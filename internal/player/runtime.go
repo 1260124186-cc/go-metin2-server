@@ -167,8 +167,16 @@ func (r *Runtime) MoveInventoryItemCount(from inventory.SlotIndex, to inventory.
 }
 
 func (r *Runtime) MoveInventoryItemCountBounded(from inventory.SlotIndex, to inventory.SlotIndex, count uint16, maxCount uint16) (inventory.MoveResult, bool) {
-	if r == nil || count == 0 {
+	if r == nil {
 		return inventory.MoveResult{}, false
+	}
+	// 零计数表示移动整个源堆叠，与无计数移动语义一致
+	if count == 0 {
+		result := inventory.MoveResult{From: from, To: to}
+		if from == to {
+			return result, true
+		}
+		return r.moveInventoryItemFullStack(from, to, result)
 	}
 	if maxCount == 0 || count > maxCount {
 		return inventory.MoveResult{}, false

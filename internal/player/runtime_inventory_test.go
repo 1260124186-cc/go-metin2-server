@@ -339,6 +339,62 @@ func TestRuntimeMoveInventoryItemCountRejectsIncompatibleOccupiedDestinationAndO
 	}
 }
 
+func TestRuntimeMoveInventoryItemCountZeroMovesFullStackIntoEmptySlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.MoveInventoryItemCountBounded(5, 6, 0, 200)
+	if !ok {
+		t.Fatal("expected zero-count item move to move the full source stack into the empty destination")
+	}
+	if !result.Changed || result.FromOccupied || !result.ToOccupied {
+		t.Fatalf("expected full-stack move result to clear source and fill destination, got %+v", result)
+	}
+	if result.From != 5 || result.To != 6 {
+		t.Fatalf("unexpected full-stack move slots: %+v", result)
+	}
+	if result.ToItem.ID != 11 || result.ToItem.Vnum != 27001 || result.ToItem.Count != 3 || result.ToItem.Slot != 6 {
+		t.Fatalf("expected full source stack to land in slot 6, got %+v", result.ToItem)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 6},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after zero-count full-stack move: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after zero-count move, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountZeroSwapsFullStackWithOccupiedDestination(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.MoveInventoryItemCountBounded(5, 8, 0, 200)
+	if !ok {
+		t.Fatal("expected zero-count item move to swap full stacks between occupied slots")
+	}
+	if !result.Changed || !result.FromOccupied || !result.ToOccupied {
+		t.Fatalf("expected swap result to describe both occupied slots, got %+v", result)
+	}
+	if result.FromItem.ID != 12 || result.FromItem.Vnum != 1120 || result.FromItem.Count != 1 || result.FromItem.Slot != 5 {
+		t.Fatalf("expected destination occupant to move into slot 5, got %+v", result.FromItem)
+	}
+	if result.ToItem.ID != 11 || result.ToItem.Vnum != 27001 || result.ToItem.Count != 3 || result.ToItem.Slot != 8 {
+		t.Fatalf("expected source stack to move into slot 8, got %+v", result.ToItem)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 5},
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after zero-count swap: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after zero-count swap, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
 func TestRuntimeRejectsLockedInventoryItemMutationWithoutMutatingState(t *testing.T) {
 	persisted := inventoryRuntimeCharacterFixture()
 	persisted.Inventory = []inventory.ItemInstance{{ID: 31, Vnum: 27001, Count: 3, Slot: 5, Locked: true}}

@@ -70,4 +70,4 @@ Current coverage:
 - `internal/proto/item` freezes the `CG::ITEM_MOVE` wire layout and invalid-header/payload rejection.
 - `internal/game` freezes GAME-phase dispatch to `HandleItemMove` and fail-closed denied behavior.
 - `internal/player` freezes runtime full-stack, counted split/merge, max-count, incompatible-destination, and locked-stack behavior.
-- `internal/minimal` freezes runtime persistence and self-frame behavior for slash-command full-stack movement and direct `CG::ITEM_MOVE` counted partial splits and compatible occupied-destination partial merges.
+- `internal/minimal` freezes runtime persistence and self-frame behavior for slash-command full-stack movement and direct `CG::ITEM_MOVE` counted partial splits and compatible occupied-destination partial merges, including the `count = 0` full-stack move/swap packet path that reuses the `GC_ITEM_DEL` / `GC_ITEM_SET` refresh frames.
