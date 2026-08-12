@@ -1,0 +1,867 @@
+package player
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/MikelCalvo/go-metin2-server/internal/inventory"
+	itemcatalog "github.com/MikelCalvo/go-metin2-server/internal/itemstore"
+	"github.com/MikelCalvo/go-metin2-server/internal/loginticket"
+)
+
+func TestRuntimeKeepsLiveCurrencyAndItemStateSeparateFromPersistedSnapshot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	moveResult, ok := runtime.MoveInventoryItem(5, 6)
+	if !ok {
+		t.Fatal("expected inventory move to succeed")
+	}
+	if moveResult.From != 5 || moveResult.To != 6 || moveResult.FromOccupied || !moveResult.ToOccupied || moveResult.ToItem.Slot != 6 || moveResult.ToItem.ID != 11 {
+		t.Fatalf("unexpected move result: %+v", moveResult)
+	}
+	equippedItem, ok := runtime.EquipItem(8, inventory.EquipmentSlotBody)
+	if !ok {
+		t.Fatal("expected equip to succeed")
+	}
+	if !equippedItem.Equipped || equippedItem.EquipSlot != inventory.EquipmentSlotBody || equippedItem.Slot != 0 || equippedItem.ID != 12 {
+		t.Fatalf("unexpected equipped item result: %+v", equippedItem)
+	}
+	runtime.SetLiveGold(88000)
+
+	gotPersisted := runtime.PersistedSnapshot()
+	if gotPersisted.Gold != 125000 {
+		t.Fatalf("expected persisted gold to stay 125000, got %d", gotPersisted.Gold)
+	}
+	if !reflect.DeepEqual(gotPersisted.Inventory, []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected persisted inventory: %#v", gotPersisted.Inventory)
+	}
+	if !reflect.DeepEqual(gotPersisted.Equipment, []inventory.ItemInstance{
+		{ID: 21, Vnum: 19, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotWeapon},
+	}) {
+		t.Fatalf("unexpected persisted equipment: %#v", gotPersisted.Equipment)
+	}
+	if persisted.Gold != 125000 || persisted.Inventory[0].Slot != 5 || len(persisted.Equipment) != 1 {
+		t.Fatalf("expected original persisted input to stay unchanged, got %+v", persisted)
+	}
+
+	gotLive := runtime.LiveCharacter()
+	if gotLive.Gold != 88000 {
+		t.Fatalf("expected live gold 88000, got %d", gotLive.Gold)
+	}
+	if !reflect.DeepEqual(gotLive.Inventory, []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 6},
+	}) {
+		t.Fatalf("unexpected live inventory: %#v", gotLive.Inventory)
+	}
+	if !reflect.DeepEqual(gotLive.Equipment, []inventory.ItemInstance{
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotBody},
+		{ID: 21, Vnum: 19, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotWeapon},
+	}) {
+		t.Fatalf("unexpected live equipment: %#v", gotLive.Equipment)
+	}
+}
+
+func TestRuntimeAccessorsDeepCopyLiveAndPersistedItemState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	persistedSnapshot := runtime.PersistedSnapshot()
+	liveInventory := runtime.LiveInventory()
+	liveEquipment := runtime.LiveEquipment()
+
+	persistedSnapshot.Inventory[0].Count = 99
+	liveInventory[0].Count = 77
+	liveEquipment[0].Vnum = 9999
+
+	if got := runtime.PersistedSnapshot().Inventory[0].Count; got != 3 {
+		t.Fatalf("expected persisted inventory count to stay 3, got %d", got)
+	}
+	if got := runtime.LiveInventory()[0].Count; got != 3 {
+		t.Fatalf("expected live inventory count to stay 3, got %d", got)
+	}
+	if got := runtime.LiveEquipment()[0].Vnum; got != 19 {
+		t.Fatalf("expected live equipment vnum to stay 19, got %d", got)
+	}
+}
+
+func TestRuntimeApplyPersistedSnapshotRealignsLiveCurrencyInventoryAndEquipment(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.MoveInventoryItem(5, 6); !ok {
+		t.Fatal("expected inventory move to succeed")
+	}
+	equippedItem, ok := runtime.EquipItem(8, inventory.EquipmentSlotBody)
+	if !ok {
+		t.Fatal("expected equip to succeed")
+	}
+	if !equippedItem.Equipped || equippedItem.EquipSlot != inventory.EquipmentSlotBody || equippedItem.ID != 12 {
+		t.Fatalf("unexpected equipped item result: %+v", equippedItem)
+	}
+	runtime.SetLiveGold(1)
+
+	updated := loginticket.Character{
+		ID:       persisted.ID,
+		VID:      persisted.VID,
+		Name:     persisted.Name,
+		MapIndex: 42,
+		X:        1700,
+		Y:        2800,
+		Empire:   persisted.Empire,
+		GuildID:  persisted.GuildID,
+		Gold:     64000,
+		Inventory: []inventory.ItemInstance{
+			{ID: 31, Vnum: 27002, Count: 9, Slot: 2},
+		},
+		Equipment: []inventory.ItemInstance{
+			{ID: 41, Vnum: 1300, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotShield},
+		},
+	}
+	runtime.ApplyPersistedSnapshot(updated)
+
+	gotPersisted := runtime.PersistedSnapshot()
+	if !reflect.DeepEqual(gotPersisted.Inventory, updated.Inventory) {
+		t.Fatalf("expected refreshed persisted inventory, got %#v want %#v", gotPersisted.Inventory, updated.Inventory)
+	}
+	if !reflect.DeepEqual(gotPersisted.Equipment, updated.Equipment) {
+		t.Fatalf("expected refreshed persisted equipment, got %#v want %#v", gotPersisted.Equipment, updated.Equipment)
+	}
+	gotLive := runtime.LiveCharacter()
+	if gotLive.MapIndex != 42 || gotLive.X != 1700 || gotLive.Y != 2800 {
+		t.Fatalf("expected live location to realign with refreshed snapshot, got %+v", gotLive)
+	}
+	if gotLive.Gold != 64000 {
+		t.Fatalf("expected live gold 64000, got %d", gotLive.Gold)
+	}
+	if !reflect.DeepEqual(gotLive.Inventory, updated.Inventory) {
+		t.Fatalf("expected live inventory to realign, got %#v want %#v", gotLive.Inventory, updated.Inventory)
+	}
+	if !reflect.DeepEqual(gotLive.Equipment, updated.Equipment) {
+		t.Fatalf("expected live equipment to realign, got %#v want %#v", gotLive.Equipment, updated.Equipment)
+	}
+}
+
+func TestRuntimeCanUnequipLiveItemBackIntoInventory(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	item, ok := runtime.UnequipItem(inventory.EquipmentSlotWeapon, 4)
+	if !ok {
+		t.Fatal("expected unequip to succeed")
+	}
+	if item.Equipped || item.EquipSlot != inventory.EquipmentSlotNone || item.Slot != 4 || item.ID != 21 {
+		t.Fatalf("unexpected unequipped item result: %+v", item)
+	}
+
+	gotLive := runtime.LiveCharacter()
+	if !reflect.DeepEqual(gotLive.Inventory, []inventory.ItemInstance{
+		{ID: 21, Vnum: 19, Count: 1, Slot: 4},
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after unequip: %#v", gotLive.Inventory)
+	}
+	if len(gotLive.Equipment) != 0 {
+		t.Fatalf("expected live equipment to be empty after unequip, got %#v", gotLive.Equipment)
+	}
+	if len(runtime.PersistedSnapshot().Equipment) != 1 {
+		t.Fatalf("expected persisted equipment to stay unchanged, got %#v", runtime.PersistedSnapshot().Equipment)
+	}
+}
+
+func TestRuntimeMoveInventoryItemSwapsOccupiedSlots(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.MoveInventoryItem(5, 8)
+	if !ok {
+		t.Fatal("expected inventory swap to succeed")
+	}
+	if !result.Changed || !result.FromOccupied || !result.ToOccupied {
+		t.Fatalf("expected swap result to describe both occupied slots, got %+v", result)
+	}
+	if result.From != 5 || result.To != 8 {
+		t.Fatalf("unexpected swap slots: %+v", result)
+	}
+	if result.FromItem.ID != 12 || result.FromItem.Slot != 5 {
+		t.Fatalf("expected destination occupant to move into slot 5, got %+v", result.FromItem)
+	}
+	if result.ToItem.ID != 11 || result.ToItem.Slot != 8 {
+		t.Fatalf("expected source item to move into slot 8, got %+v", result.ToItem)
+	}
+
+	gotLive := runtime.LiveInventory()
+	if !reflect.DeepEqual(gotLive, []inventory.ItemInstance{
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 5},
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after swap: %#v", gotLive)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountSplitsPartialStackIntoEmptySlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.MoveInventoryItemCount(5, 6, 2)
+	if !ok {
+		t.Fatal("expected partial stack move count into empty carried slot to succeed")
+	}
+	if !result.Changed || !result.FromOccupied || !result.ToOccupied {
+		t.Fatalf("expected split result to refresh both source and destination slots, got %+v", result)
+	}
+	if result.From != 5 || result.To != 6 {
+		t.Fatalf("unexpected split slots: %+v", result)
+	}
+	if result.FromItem.ID != 11 || result.FromItem.Vnum != 27001 || result.FromItem.Count != 1 || result.FromItem.Slot != 5 {
+		t.Fatalf("expected source stack to retain one item at slot 5, got %+v", result.FromItem)
+	}
+	if result.ToItem.ID == 0 || result.ToItem.ID == result.FromItem.ID || result.ToItem.Vnum != 27001 || result.ToItem.Count != 2 || result.ToItem.Slot != 6 {
+		t.Fatalf("expected split stack clone with a fresh instance id at slot 6, got %+v", result.ToItem)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 1, Slot: 5},
+		{ID: result.ToItem.ID, Vnum: 27001, Count: 2, Slot: 6},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after partial split: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after partial split, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountMergesPartialStackIntoCompatibleDestination(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+		{ID: 12, Vnum: 27001, Count: 2, Slot: 8},
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.MoveInventoryItemCount(5, 8, 2)
+	if !ok {
+		t.Fatal("expected partial stack move count into compatible occupied destination to succeed")
+	}
+	if !result.Changed || !result.FromOccupied || !result.ToOccupied {
+		t.Fatalf("expected merge result to refresh both slots, got %+v", result)
+	}
+	if result.FromItem.ID != 11 || result.FromItem.Vnum != 27001 || result.FromItem.Count != 1 || result.FromItem.Slot != 5 {
+		t.Fatalf("expected source stack to retain one item at slot 5, got %+v", result.FromItem)
+	}
+	if result.ToItem.ID != 12 || result.ToItem.Vnum != 27001 || result.ToItem.Count != 4 || result.ToItem.Slot != 8 {
+		t.Fatalf("expected destination stack to grow in slot 8, got %+v", result.ToItem)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 1, Slot: 5},
+		{ID: 12, Vnum: 27001, Count: 4, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after partial merge: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after partial merge, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountBoundedRejectsDestinationAboveTemplateMaxWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+		{ID: 12, Vnum: 27001, Count: 199, Slot: 8},
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.MoveInventoryItemCountBounded(5, 8, 2, 200); ok {
+		t.Fatal("expected partial stack merge above template max_count to fail closed")
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected template-bounded merge rejection to leave live inventory unchanged, got %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected template-bounded merge rejection to leave persisted inventory unchanged, got %#v", runtime.PersistedSnapshot().Inventory)
+	}
+
+	result, ok := runtime.MoveInventoryItemCountBounded(5, 8, 1, 200)
+	if !ok {
+		t.Fatal("expected partial stack merge up to template max_count to succeed")
+	}
+	if result.FromItem.Count != 2 || result.ToItem.Count != 200 {
+		t.Fatalf("unexpected bounded merge result: %+v", result)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountRejectsOverflowingDestinationStackWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+		{ID: 12, Vnum: 27001, Count: ^uint16(0), Slot: 8},
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.MoveInventoryItemCount(5, 8, 1); ok {
+		t.Fatal("expected partial stack merge into overflowing destination to fail closed")
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected overflowing merge rejection to leave live inventory unchanged, got %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected overflowing merge rejection to leave persisted inventory unchanged, got %#v", runtime.PersistedSnapshot().Inventory)
+	}
+}
+
+func TestRuntimeMoveInventoryItemCountRejectsIncompatibleOccupiedDestinationAndOversizedStackMoves(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.MoveInventoryItemCount(5, 8, 2); ok {
+		t.Fatal("expected partial stack move count into incompatible occupied destination to fail closed until swap-with-count semantics are owned")
+	}
+	if _, ok := runtime.MoveInventoryItemCount(5, 6, 4); ok {
+		t.Fatal("expected oversized stack move count to fail closed")
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected rejected counted moves to leave live inventory unchanged, got %#v", runtime.LiveInventory())
+	}
+
+	result, ok := runtime.MoveInventoryItemCount(5, 6, 3)
+	if !ok {
+		t.Fatal("expected exact counted full-stack move to succeed")
+	}
+	if !result.Changed || result.ToItem.Slot != 6 || result.ToItem.Count != 3 {
+		t.Fatalf("unexpected exact counted move result: %+v", result)
+	}
+}
+
+func TestRuntimeRejectsLockedInventoryItemMutationWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{{ID: 31, Vnum: 27001, Count: 3, Slot: 5, Locked: true}}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200, UseEffect: &itemcatalog.UseEffect{PointType: 1, PointIndex: 1, PointDelta: 50, Message: "used"}}
+
+	if _, ok := runtime.MoveInventoryItem(5, 6); ok {
+		t.Fatal("expected locked carried-slot item to reject inventory move")
+	}
+	if _, ok := runtime.MoveInventoryItemCount(5, 6, 3); ok {
+		t.Fatal("expected locked carried-slot item to reject counted inventory move")
+	}
+	if _, ok := runtime.EquipItem(5, inventory.EquipmentSlotBody); ok {
+		t.Fatal("expected locked carried-slot item to reject equip")
+	}
+	if _, ok := runtime.UseItem(5, template); ok {
+		t.Fatal("expected locked carried-slot item to reject use")
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected locked item mutation attempts to leave live inventory unchanged, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after locked item mutation attempts, got %#v", runtime.PersistedSnapshot().Inventory)
+	}
+}
+
+func TestRuntimeRejectsLockedEquippedItemUnequipWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = nil
+	persisted.Equipment = []inventory.ItemInstance{{ID: 41, Vnum: 19, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotWeapon, Locked: true}}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.UnequipItem(inventory.EquipmentSlotWeapon, 4); ok {
+		t.Fatal("expected locked equipped item to reject unequip")
+	}
+	if !reflect.DeepEqual(runtime.LiveEquipment(), persisted.Equipment) {
+		t.Fatalf("expected locked equipped item attempt to leave live equipment unchanged, got %#v want %#v", runtime.LiveEquipment(), persisted.Equipment)
+	}
+	if len(runtime.LiveInventory()) != 0 {
+		t.Fatalf("expected locked equipped item attempt to leave live inventory empty, got %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Equipment, persisted.Equipment) {
+		t.Fatalf("expected persisted equipment to stay unchanged after locked equipped item attempt, got %#v", runtime.PersistedSnapshot().Equipment)
+	}
+}
+
+func TestRuntimeBuyMerchantItemDoesNotMergeIntoLockedCompatibleStack(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory[0].Locked = true
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 2, 50); failure != "" {
+		t.Fatalf("expected locked compatible stack to be skipped in favor of fresh placement, got failure %q", failure)
+	}
+	result, ok := runtime.BuyMerchantItem(template, 2, 50)
+	if !ok {
+		t.Fatal("expected merchant buy to allocate fresh slot when only compatible stack is locked")
+	}
+	if len(result.ItemChanges) != 1 || !result.ItemChanges[0].Created || result.ItemChanges[0].Item.Slot != 0 || result.ItemChanges[0].Item.Count != 2 {
+		t.Fatalf("expected fresh-slot placement instead of locked-stack merge, got %+v", result.ItemChanges)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 22, Vnum: 27001, Count: 2, Slot: 0},
+		{ID: 11, Vnum: 27001, Count: 3, Slot: 5, Locked: true},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after locked-stack-skipping merchant buy: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after locked-stack-skipping merchant buy, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeBuyMerchantItemMergesIntoExistingCompatibleStackBeforeAllocatingNewSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.BuyMerchantItem(itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}, 2, 50)
+	if !ok {
+		t.Fatal("expected merchant buy merge to succeed")
+	}
+	if result.Gold != 124950 {
+		t.Fatalf("expected merged merchant buy to debit gold to 124950, got %d", result.Gold)
+	}
+	if len(result.Items) != 1 || result.Items[0].ID != 11 || result.Items[0].Vnum != 27001 || result.Items[0].Count != 5 || result.Items[0].Slot != 5 {
+		t.Fatalf("unexpected merged merchant buy items result: %+v", result.Items)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 5, Slot: 5},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after merged merchant buy: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after merged merchant buy, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeBuyMerchantItemPartiallyMergesThenUsesFreshSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory[0].Count = 199
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.BuyMerchantItem(itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}, 2, 50)
+	if !ok {
+		t.Fatal("expected merchant buy partial-merge path to succeed")
+	}
+	if result.Gold != 124950 {
+		t.Fatalf("expected partial-merge merchant buy to debit gold to 124950, got %d", result.Gold)
+	}
+	if len(result.Items) != 2 || result.Items[0].ID != 22 || result.Items[0].Vnum != 27001 || result.Items[0].Count != 1 || result.Items[0].Slot != 0 || result.Items[1].ID != 11 || result.Items[1].Vnum != 27001 || result.Items[1].Count != 200 || result.Items[1].Slot != 5 {
+		t.Fatalf("unexpected partial-merge merchant buy items result: %+v", result.Items)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 22, Vnum: 27001, Count: 1, Slot: 0},
+		{ID: 11, Vnum: 27001, Count: 200, Slot: 5},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after partial-merge merchant buy: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after partial-merge merchant buy, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeBuyMerchantItemFansOutAcrossSeveralExistingCompatibleStacksWithoutFreshSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = make([]inventory.ItemInstance, 0, int(inventory.CarriedInventorySlotCount))
+	for slot := inventory.SlotIndex(0); slot < inventory.CarriedInventorySlotCount; slot++ {
+		item := inventory.ItemInstance{ID: 1000 + uint64(slot), Vnum: 40000 + uint32(slot), Count: 1, Slot: slot}
+		switch slot {
+		case 5:
+			item = inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 199, Slot: slot}
+		case 7:
+			item = inventory.ItemInstance{ID: 79, Vnum: 27001, Count: 199, Slot: slot}
+		}
+		persisted.Inventory = append(persisted.Inventory, item)
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 2, 50); failure != "" {
+		t.Fatalf("expected distributed-stack merchant buy validation to succeed, got %q", failure)
+	}
+	result, ok := runtime.BuyMerchantItem(template, 2, 50)
+	if !ok {
+		t.Fatal("expected distributed-stack merchant buy to succeed without a fresh slot")
+	}
+	if result.Gold != 124950 {
+		t.Fatalf("expected distributed-stack merchant buy to debit gold to 124950, got %d", result.Gold)
+	}
+	if len(result.Items) != 2 || result.Items[0].ID != 77 || result.Items[0].Vnum != 27001 || result.Items[0].Count != 200 || result.Items[0].Slot != 5 || result.Items[1].ID != 79 || result.Items[1].Vnum != 27001 || result.Items[1].Count != 200 || result.Items[1].Slot != 7 {
+		t.Fatalf("unexpected distributed-stack merchant buy items result: %+v", result.Items)
+	}
+	if gotLive := runtime.LiveInventory(); !reflect.DeepEqual(gotLive[5], inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 200, Slot: 5}) || !reflect.DeepEqual(gotLive[7], inventory.ItemInstance{ID: 79, Vnum: 27001, Count: 200, Slot: 7}) {
+		t.Fatalf("unexpected live inventory after distributed-stack merchant buy at slots 5/7: %#v", gotLive)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after distributed-stack merchant buy, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeBuyMerchantItemFansOutOnlyAcrossUnlockedCompatibleStacks(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = make([]inventory.ItemInstance, 0, int(inventory.CarriedInventorySlotCount))
+	for slot := inventory.SlotIndex(0); slot < inventory.CarriedInventorySlotCount; slot++ {
+		item := inventory.ItemInstance{ID: 1000 + uint64(slot), Vnum: 40000 + uint32(slot), Count: 1, Slot: slot}
+		switch slot {
+		case 5:
+			item = inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 199, Slot: slot}
+		case 7:
+			item = inventory.ItemInstance{ID: 79, Vnum: 27001, Count: 199, Slot: slot, Locked: true}
+		case 9:
+			item = inventory.ItemInstance{ID: 81, Vnum: 27001, Count: 199, Slot: slot}
+		}
+		persisted.Inventory = append(persisted.Inventory, item)
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 2, 50); failure != "" {
+		t.Fatalf("expected locked partial stack to be skipped during fan-out validation, got %q", failure)
+	}
+	result, ok := runtime.BuyMerchantItem(template, 2, 50)
+	if !ok {
+		t.Fatal("expected merchant buy to fan out across unlocked stacks while skipping locked stack")
+	}
+	if len(result.Items) != 2 || result.Items[0].ID != 77 || result.Items[0].Count != 200 || result.Items[0].Slot != 5 || result.Items[1].ID != 81 || result.Items[1].Count != 200 || result.Items[1].Slot != 9 {
+		t.Fatalf("expected fan-out to skip locked slot 7 and fill slots 5/9, got %+v", result.Items)
+	}
+	gotLive := runtime.LiveInventory()
+	if !reflect.DeepEqual(gotLive[5], inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 200, Slot: 5}) || !reflect.DeepEqual(gotLive[7], inventory.ItemInstance{ID: 79, Vnum: 27001, Count: 199, Slot: 7, Locked: true}) || !reflect.DeepEqual(gotLive[9], inventory.ItemInstance{ID: 81, Vnum: 27001, Count: 200, Slot: 9}) {
+		t.Fatalf("unexpected live inventory after locked-stack-skipping fan-out: %#v", gotLive)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) {
+		t.Fatalf("expected persisted inventory to stay unchanged after locked-stack-skipping fan-out, got %#v want %#v", runtime.PersistedSnapshot().Inventory, persisted.Inventory)
+	}
+}
+
+func TestRuntimeBuyMerchantItemFansOutAcrossSeveralExistingCompatibleStacksThenUsesFreshSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{
+		{ID: 77, Vnum: 27001, Count: 199, Slot: 5},
+		{ID: 79, Vnum: 27001, Count: 198, Slot: 7},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 4, 200); failure != "" {
+		t.Fatalf("expected distributed-stack-plus-fresh merchant buy validation to succeed, got %q", failure)
+	}
+	result, ok := runtime.BuyMerchantItem(template, 4, 200)
+	if !ok {
+		t.Fatal("expected distributed-stack-plus-fresh merchant buy to succeed")
+	}
+	if result.Gold != 124800 {
+		t.Fatalf("expected distributed-stack-plus-fresh merchant buy to debit gold to 124800, got %d", result.Gold)
+	}
+	if len(result.Items) != 3 || result.Items[0].ID != 80 || result.Items[0].Vnum != 27001 || result.Items[0].Count != 1 || result.Items[0].Slot != 0 || result.Items[1].ID != 77 || result.Items[1].Vnum != 27001 || result.Items[1].Count != 200 || result.Items[1].Slot != 5 || result.Items[2].ID != 79 || result.Items[2].Vnum != 27001 || result.Items[2].Count != 200 || result.Items[2].Slot != 7 {
+		t.Fatalf("unexpected distributed-stack-plus-fresh merchant buy items result: %+v", result.Items)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 80, Vnum: 27001, Count: 1, Slot: 0},
+		{ID: 77, Vnum: 27001, Count: 200, Slot: 5},
+		{ID: 79, Vnum: 27001, Count: 200, Slot: 7},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after distributed-stack-plus-fresh merchant buy: %#v", runtime.LiveInventory())
+	}
+}
+
+func TestRuntimeBuyMerchantItemMergesIntoLowestCompatibleSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{
+		{ID: 51, Vnum: 27001, Count: 3, Slot: 9},
+		{ID: 52, Vnum: 27001, Count: 4, Slot: 2},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.BuyMerchantItem(itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}, 1, 50)
+	if !ok {
+		t.Fatal("expected merchant buy lowest-slot merge to succeed")
+	}
+	if len(result.Items) != 1 || result.Items[0].ID != 52 || result.Items[0].Vnum != 27001 || result.Items[0].Count != 5 || result.Items[0].Slot != 2 {
+		t.Fatalf("unexpected lowest-slot merge result: %+v", result.Items)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 52, Vnum: 27001, Count: 5, Slot: 2},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+		{ID: 51, Vnum: 27001, Count: 3, Slot: 9},
+	}) {
+		t.Fatalf("unexpected live inventory after lowest-slot merge: %#v", runtime.LiveInventory())
+	}
+}
+
+func TestRuntimeValidateMerchantBuyRejectsInsufficientGoldWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 1, 125001); failure != MerchantBuyFailureInsufficientGold {
+		t.Fatalf("expected insufficient-gold merchant buy failure, got %q", failure)
+	}
+	if _, ok := runtime.BuyMerchantItem(template, 1, 125001); ok {
+		t.Fatal("expected insufficient-gold merchant buy to fail")
+	}
+	if got := runtime.LiveGold(); got != 125000 {
+		t.Fatalf("expected live gold to stay 125000 after insufficient-gold validation, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after insufficient-gold validation, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+}
+
+func TestRuntimeValidateMerchantBuyRejectsNoValidPlacementWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = make([]inventory.ItemInstance, 0, int(inventory.CarriedInventorySlotCount))
+	for slot := inventory.SlotIndex(0); slot < inventory.CarriedInventorySlotCount; slot++ {
+		item := inventory.ItemInstance{ID: 1000 + uint64(slot), Vnum: 40000 + uint32(slot), Count: 1, Slot: slot}
+		if slot == 5 {
+			item = inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 199, Slot: slot}
+		}
+		persisted.Inventory = append(persisted.Inventory, item)
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 2, 50); failure != MerchantBuyFailureNoValidPlacement {
+		t.Fatalf("expected no-valid-placement merchant buy failure, got %q", failure)
+	}
+	if _, ok := runtime.BuyMerchantItem(template, 2, 50); ok {
+		t.Fatal("expected no-valid-placement merchant buy to fail")
+	}
+	if got := runtime.LiveGold(); got != 125000 {
+		t.Fatalf("expected live gold to stay 125000 after no-placement validation, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after no-placement validation, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+}
+
+func TestRuntimeValidateMerchantBuyRejectsDistributedRemainderWithoutFreshSlot(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = make([]inventory.ItemInstance, 0, int(inventory.CarriedInventorySlotCount))
+	for slot := inventory.SlotIndex(0); slot < inventory.CarriedInventorySlotCount; slot++ {
+		item := inventory.ItemInstance{ID: 2000 + uint64(slot), Vnum: 50000 + uint32(slot), Count: 1, Slot: slot}
+		switch slot {
+		case 5:
+			item = inventory.ItemInstance{ID: 77, Vnum: 27001, Count: 199, Slot: slot}
+		case 7:
+			item = inventory.ItemInstance{ID: 79, Vnum: 27001, Count: 198, Slot: slot}
+		}
+		persisted.Inventory = append(persisted.Inventory, item)
+	}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+	template := itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200}
+
+	if failure := runtime.ValidateMerchantBuy(template, 4, 200); failure != MerchantBuyFailureNoValidPlacement {
+		t.Fatalf("expected distributed remainder without fresh-slot merchant buy failure, got %q", failure)
+	}
+	if _, ok := runtime.BuyMerchantItem(template, 4, 200); ok {
+		t.Fatal("expected distributed remainder without fresh-slot merchant buy to fail")
+	}
+	if got := runtime.LiveGold(); got != 125000 {
+		t.Fatalf("expected live gold to stay 125000 after distributed remainder without fresh-slot validation, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after distributed remainder without fresh-slot validation, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+}
+
+func TestRuntimeSellMerchantItemRemovesWholeStackAndCreditsGold(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.SellMerchantItem(5, 0, 10)
+	if !ok {
+		t.Fatal("expected whole-stack merchant sell to succeed")
+	}
+	if !result.ItemRemoved || result.Slot != 5 || result.Gold != 125030 {
+		t.Fatalf("unexpected whole-stack sell result: %+v", result)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after whole-stack sell: %#v", runtime.LiveInventory())
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) || runtime.PersistedSnapshot().Gold != persisted.Gold {
+		t.Fatalf("expected persisted state to stay unchanged after merchant sell, got %+v", runtime.PersistedSnapshot())
+	}
+}
+
+func TestRuntimeSellMerchantItemDecrementsPartialStackAndCreditsGold(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	result, ok := runtime.SellMerchantItem(5, 2, 10)
+	if !ok {
+		t.Fatal("expected partial-stack merchant sell to succeed")
+	}
+	if result.ItemRemoved || result.Slot != 5 || result.Item.ID != 11 || result.Item.Count != 1 || result.Gold != 125020 {
+		t.Fatalf("unexpected partial-stack sell result: %+v", result)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), []inventory.ItemInstance{
+		{ID: 11, Vnum: 27001, Count: 1, Slot: 5},
+		{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+	}) {
+		t.Fatalf("unexpected live inventory after partial-stack sell: %#v", runtime.LiveInventory())
+	}
+}
+
+func TestMerchantSellUnitPriceFromTemplateUsesLegacyFloorAfterTax(t *testing.T) {
+	price, ok := MerchantSellUnitPrice(itemcatalog.Template{Vnum: 27001, Name: "Small Red Potion", Stackable: true, MaxCount: 200, ShopBuyPrice: 500})
+	if !ok {
+		t.Fatal("expected sell unit price to resolve from item template shop-buy price")
+	}
+	if price != 97 {
+		t.Fatalf("expected legacy-compatible unit sell price 97 for shop-buy price 500, got %d", price)
+	}
+}
+
+func TestMerchantSellCreditForCountPerGoldTemplateUsesLegacyCountDivision(t *testing.T) {
+	credit, ok := MerchantSellCredit(itemcatalog.Template{Vnum: 80001, Name: "Bundle", Stackable: true, MaxCount: 200, ShopBuyPrice: 5, SellCountPerGold: true, UseEffect: &itemcatalog.UseEffect{PointType: 1, PointIndex: 1, PointDelta: 1, Message: "metadata"}}, 25)
+	if !ok {
+		t.Fatal("expected count-per-gold sell credit to resolve")
+	}
+	if credit != 1 {
+		t.Fatalf("expected count-per-gold credit 1 after legacy count division, /5 floor, and tax, got %d", credit)
+	}
+
+	_, ok = MerchantSellCredit(itemcatalog.Template{Vnum: 80001, Name: "Bundle", Stackable: true, MaxCount: 200, ShopBuyPrice: 5, SellCountPerGold: true, UseEffect: &itemcatalog.UseEffect{PointType: 1, PointIndex: 1, PointDelta: 1, Message: "metadata"}}, 12)
+	if ok {
+		t.Fatal("expected small count-per-gold sell credit to fail closed after legacy floor/tax")
+	}
+
+	credit, ok = MerchantSellCredit(itemcatalog.Template{Vnum: 80002, Name: "Raw Bundle", Stackable: true, MaxCount: 200, SellCountPerGold: true, UseEffect: &itemcatalog.UseEffect{PointType: 1, PointIndex: 1, PointDelta: 1, Message: "metadata"}}, 12)
+	if !ok {
+		t.Fatal("expected zero-price count-per-gold sell credit to use sold count")
+	}
+	if credit != 2 {
+		t.Fatalf("expected zero-price count-per-gold credit 2 after legacy floor/tax, got %d", credit)
+	}
+}
+
+func TestMerchantSellCreditRejectsAntiSellTemplate(t *testing.T) {
+	_, ok := MerchantSellCredit(itemcatalog.Template{Vnum: 27001, Name: "Bound Potion", Stackable: true, MaxCount: 200, ShopBuyPrice: 500, AntiSell: true}, 3)
+	if ok {
+		t.Fatal("expected anti-sell template to reject merchant sell credit")
+	}
+}
+
+func TestRuntimeSellMerchantItemRejectsInvalidInputWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.SellMerchantItem(42, 1, 10); ok {
+		t.Fatal("expected absent-slot merchant sell to fail")
+	}
+	if _, ok := runtime.SellMerchantItem(5, 1, 0); ok {
+		t.Fatal("expected zero unit-price merchant sell to fail")
+	}
+	if _, ok := runtime.SellMerchantItem(5, 4, 10); ok {
+		t.Fatal("expected over-count merchant sell to fail")
+	}
+	if _, ok := runtime.MerchantSellCount(5, 4); ok {
+		t.Fatal("expected over-count merchant sell count resolution to fail")
+	}
+	if got := runtime.LiveGold(); got != persisted.Gold {
+		t.Fatalf("expected live gold to stay unchanged after invalid sell attempts, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after invalid sell attempts, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+}
+
+func TestRuntimeSellMerchantItemRejectsCarriedSlotMarkedEquippedWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{{ID: 31, Vnum: 27001, Count: 3, Slot: 5, Equipped: true, EquipSlot: inventory.EquipmentSlotWeapon}}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.SellMerchantItem(5, 1, 10); ok {
+		t.Fatal("expected carried-slot item marked equipped to fail merchant sell")
+	}
+	if _, ok := runtime.MerchantSellCount(5, 1); ok {
+		t.Fatal("expected carried-slot item marked equipped to fail merchant sell count resolution")
+	}
+	if got := runtime.LiveGold(); got != persisted.Gold {
+		t.Fatalf("expected live gold to stay unchanged after equipped carried-slot sell attempt, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after equipped carried-slot sell attempt, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) || runtime.PersistedSnapshot().Gold != persisted.Gold {
+		t.Fatalf("expected persisted state to stay unchanged after equipped carried-slot sell attempt, got %+v", runtime.PersistedSnapshot())
+	}
+}
+
+func TestRuntimeSellMerchantItemRejectsLockedCarriedSlotWithoutMutatingState(t *testing.T) {
+	persisted := inventoryRuntimeCharacterFixture()
+	persisted.Inventory = []inventory.ItemInstance{{ID: 31, Vnum: 27001, Count: 3, Slot: 5, Locked: true}}
+	runtime := NewRuntime(persisted, SessionLink{Login: "peer-two", CharacterIndex: 1})
+
+	if _, ok := runtime.SellMerchantItem(5, 1, 10); ok {
+		t.Fatal("expected locked carried-slot item to fail merchant sell")
+	}
+	if _, ok := runtime.MerchantSellCount(5, 1); ok {
+		t.Fatal("expected locked carried-slot item to fail merchant sell count resolution")
+	}
+	if got := runtime.LiveGold(); got != persisted.Gold {
+		t.Fatalf("expected live gold to stay unchanged after locked carried-slot sell attempt, got %d", got)
+	}
+	if !reflect.DeepEqual(runtime.LiveInventory(), persisted.Inventory) {
+		t.Fatalf("expected live inventory to stay unchanged after locked carried-slot sell attempt, got %#v want %#v", runtime.LiveInventory(), persisted.Inventory)
+	}
+	if !reflect.DeepEqual(runtime.PersistedSnapshot().Inventory, persisted.Inventory) || runtime.PersistedSnapshot().Gold != persisted.Gold {
+		t.Fatalf("expected persisted state to stay unchanged after locked carried-slot sell attempt, got %+v", runtime.PersistedSnapshot())
+	}
+}
+
+func TestNilRuntimeInventoryEquipmentAndCurrencyHelpersAreSafe(t *testing.T) {
+	var runtime *Runtime
+
+	if got := runtime.LiveGold(); got != 0 {
+		t.Fatalf("expected zero live gold, got %d", got)
+	}
+	if got := runtime.LiveInventory(); len(got) != 0 {
+		t.Fatalf("expected empty live inventory, got %#v", got)
+	}
+	if got := runtime.LiveEquipment(); len(got) != 0 {
+		t.Fatalf("expected empty live equipment, got %#v", got)
+	}
+	runtime.SetLiveGold(10)
+	if _, ok := runtime.MoveInventoryItem(1, 2); ok {
+		t.Fatal("expected nil runtime inventory move to fail")
+	}
+	if _, ok := runtime.EquipItem(1, inventory.EquipmentSlotBody); ok {
+		t.Fatal("expected nil runtime equip to fail")
+	}
+	if _, ok := runtime.UnequipItem(inventory.EquipmentSlotWeapon, 2); ok {
+		t.Fatal("expected nil runtime unequip to fail")
+	}
+}
+
+func inventoryRuntimeCharacterFixture() loginticket.Character {
+	return loginticket.Character{
+		ID:       0x01030102,
+		VID:      0x02040102,
+		Name:     "PeerTwo",
+		MapIndex: 1,
+		X:        1300,
+		Y:        2300,
+		Empire:   2,
+		GuildID:  15,
+		Gold:     125000,
+		Inventory: []inventory.ItemInstance{
+			{ID: 11, Vnum: 27001, Count: 3, Slot: 5},
+			{ID: 12, Vnum: 1120, Count: 1, Slot: 8},
+		},
+		Equipment: []inventory.ItemInstance{
+			{ID: 21, Vnum: 19, Count: 1, Slot: 0, Equipped: true, EquipSlot: inventory.EquipmentSlotWeapon},
+		},
+	}
+}

@@ -1,0 +1,21 @@
+# Binaries and build artifacts
+bin/
+dist/
+coverage.out
+*.test
+*.out
+.coverprofile
+
+# IDEs / editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Local runtime data
+.env
+.env.local
+.pprof/
+
+# Local agent/planning state
+.hermes/

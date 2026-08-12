@@ -1,0 +1,221 @@
+# Content Spawn-Groups Bootstrap
+
+This document freezes the first authored content contract for attackable non-player spawns in `go-metin2-server`.
+
+It sits on top of:
+- `combat-training-dummy-bootstrap.md`
+- `combat-normal-attack-bootstrap.md`
+- `non-player-death-respawn-bootstrap.md`
+- `static-actor-interaction-authoring.md`
+- `non-player-entity-bootstrap.md`
+
+Those documents already freeze:
+- visible non-player runtime identity and deterministic file-backed authored content seams
+- one real `training_dummy` combat loop with owned target, attack, HP, death, and respawn behavior
+- authored `combat_profile` metadata for bootstrap combatants
+- deterministic import/export for bootstrap authored content bundles
+
+What this document adds is the next narrower question:
+
+**What is the smallest honest authored content shape for loading one attackable non-player spawn from content without pretending that packs, wandering AI, loot tables, or a full mob system already exist?**
+
+## Scope
+
+This contract currently applies only to:
+- authored content loaded by the current single-process bootstrap runtime
+- one stable top-level authored collection named `spawn_groups`
+- stationary non-player combatants only
+- one authored `combat_profile` per spawn group
+- one authored spawn position on one map per spawn group
+- one server-owned respawn lifecycle that recreates the combatant from authored content after death
+- deterministic content import/export and validation before runtime mutation
+
+This contract does **not** yet claim:
+- roaming/wandering/pathing AI
+- pack behaviors or multi-wave encounters
+- loot, EXP, quest rewards, drops, or corpse interactions
+- spawn conditions, timers authored per player, or scripting hooks
+- hostility/retaliation logic beyond the already-owned combat loop
+- dynamic difficulty, random rolls, or weighted spawn tables
+- persistence of live HP/dead state across daemon restart
+
+## Why a spawn-group contract now
+
+The repository already owns a real first combat loop, but the current attackable actor is still effectively seeded through runtime/bootstrap seams.
+
+The next honest step is not “full mobs.”
+It is a tiny authored contract that can answer four concrete questions:
+- which attackable actor should exist
+- where it should appear
+- which `combat_profile` should define its combat defaults
+- which authored identity should own its death-to-respawn recreation
+
+That is enough to move from a bootstrap-only dummy toward real content runtime without opening AI or gameplay systems the repo does not yet own.
+
+## First authored shape
+
+The first owned content shape is a new top-level bundle collection:
+- `spawn_groups`
+
+A spawn group is currently intentionally tiny and can be represented as JSON equivalent to:
+
+```json
+{
+  "ref": "practice.training_dummy_a",
+  "name": "Training Dummy A",
+  "map_index": 42,
+  "x": 1775,
+  "y": 2875,
+  "race_num": 20350,
+  "combat_profile": "training_dummy"
+}
+```
+
+In bundle form, the future authored surface is therefore:
+
+```json
+{
+  "spawn_groups": [
+    {
+      "ref": "practice.training_dummy_a",
+      "name": "Training Dummy A",
+      "map_index": 42,
+      "x": 1775,
+      "y": 2875,
+      "race_num": 20350,
+      "combat_profile": "training_dummy"
+    }
+  ]
+}
+```
+
+## Field meanings
+
+The first bootstrap spawn-group contract freezes these fields:
+- `ref`
+  - stable authored identifier for the spawn group
+  - unique within the bundle
+  - this is the authored identity that future runtime respawn ownership binds to
+- `name`
+  - optional/operator-friendly display label
+  - may surface in debugging, QA, or future operator tooling
+- `map_index`
+  - the effective bootstrap map where the combatant should spawn
+- `x`, `y`
+  - authored world coordinates for the spawn point
+- `race_num`
+  - the bootstrap non-player class/template identifier already used by static actors
+- `combat_profile`
+  - required authored combat metadata selector
+  - `training_dummy` is the first owned value
+
+## Why call it a group if it is one actor
+
+The pluralized concept is intentional even though the first version is size `1`.
+
+The repository needs one authored identity that owns respawn and future widening to simple packs.
+If the first contract were named only as a single actor record, later slices would have to rename the seam just to add a second member.
+
+So the first bootstrap rule is:
+- a spawn group currently recreates exactly one stationary combatant
+- future slices may widen the *members inside a group*
+- the top-level authored identity (`ref`) should not need to change when that widening happens
+
+## Ownership split
+
+This slice freezes a narrow ownership model:
+
+### Spawn group owns
+- authored identity (`ref`)
+- map placement (`map_index`, `x`, `y`)
+- visual/template selection (`race_num`, optional `name`)
+- combat-profile selection (`combat_profile`)
+
+### Combat profile owns
+- combat defaults and rules shared by authored actors using that profile
+- for the current bootstrap profile, that includes the existing training-dummy HP/death/respawn semantics already frozen elsewhere
+
+### Runtime owns
+- live entity IDs / VIDs
+- current HP, dead/live state, and pending respawn bookkeeping
+- the act of removing and recreating the visible runtime actor after death
+
+This means respawn remains **server-driven runtime behavior**, but the runtime now knows *what to recreate and where* because the authored spawn group owns that identity and placement.
+
+## Respawn rule for the first content-loaded combatant
+
+The first spawn-group contract keeps respawn deliberately narrow:
+- death still follows `non-player-death-respawn-bootstrap.md`
+- respawn is still server-driven, not client-requested
+- the recreated actor returns at the authored spawn-group position
+- the recreated actor uses the authored `combat_profile`
+- the live runtime actor after respawn is a fresh instance of the same authored spawn group, not persistence resurrecting an old runtime entity ID
+
+What is **not** yet frozen here:
+- per-group custom respawn delays
+- conditional spawn windows
+- pack-wide synchronized respawn
+- scripted on-death / on-respawn hooks
+
+## Validation rules
+
+The first content contract should fail closed when:
+- `ref` is empty or duplicated
+- `map_index` is `0`
+- `race_num` is `0`
+- `combat_profile` is missing or unknown
+- coordinates are malformed for the current bundle schema
+
+Import should reject malformed spawn groups before mutating live runtime state.
+
+## Relationship to existing static actors
+
+This document does **not** retroactively make every static actor attackable.
+
+The intended separation is:
+- `static_actors` remain the authored seam for visible world actors that may also carry interaction metadata
+- `spawn_groups` become the authored seam for runtime-owned attackable combat spawns
+
+A future actor might visually resemble a static actor, but attackable respawn-owned content should load through `spawn_groups`, not by treating every bootstrap static actor as a hidden mob.
+
+## Explicit non-goals
+
+This slice does **not** yet freeze:
+- multi-member spawn packs
+- patrol routes or idle roaming
+- broader hostile retaliation or aggro-lite behavior beyond the first fresh-third-party `TARGET` gate, the first same-target `250ms` normal-attack cadence window, plus one sustained delayed self-only server-origin retaliation cadence at a time
+- random spawn selection from a pool
+- loot tables, kill rewards, or corpse gameplay
+- authored interaction metadata on attackable spawn groups
+- migrations from old static-actor records into spawn groups
+
+The first owned hostile post-hit reaction is intentionally tiny:
+- once a visible content-loaded practice mob from `spawn_groups` accepts its first authoritative hit, fresh third-party `TARGET` attempts now fail closed until the existing death / respawn reset boundary unless the engaged owner's retaliation-driven `0`-HP death clears that engagement first
+- that same first authoritative hit also clears any other session's already-selected shared-world combat-target ownership for that same mob and queues one self-only `GC TARGET(0, 0)` clear to each still-live affected third party, so a third party who preselected it before the owner hit cannot keep or visually retain a stale target-selection bypass before later `ATTACK` or fresh `TARGET` retries stay blocked until the owned release boundary is reached
+- repeated normal `ATTACK` attempts against that same live selected target snapshot now also obey one fixed server-owned `250ms` cadence window; denied attempts inside the window stay silent and do not mutate HP or retaliation state
+- while that practice mob stays alive, each accepted owner-side normal hit now also appends one immediate self-only `GC POINT_CHANGE` HP decrement to the engaged player's outgoing success frames
+- the first accepted live owner hit also arms one delayed self-only `GC POINT_CHANGE` follow-up beat after `1s`; it arrives through the pending server-frame path even if the owner sends no second `ATTACK`
+- while that same engagement remains live, each delayed beat that fires automatically arms the next one after the same fixed delay, so the cadence is now independent from later client attack frames
+- that owner-side retaliation point-loss now clamps at the current bootstrap HP floor too: neither the immediate hit-triggered tick nor the delayed follow-up cadence can drive the owner's visible HP below `0`, and once `0` is reached the current slice simply stops further retaliation point-loss without yet claiming broader player-death choreography
+- those immediate and delayed owner-side retaliation point-loss beats are currently live-runtime only for that engaged selected session: they do **not** write the persisted account snapshot, and later position-only persistence helpers (`MOVE`, `SYNC_POSITION`, or transfer rebootstrap saves), successful slash `/use_item`, carried-slot `ITEM_USE`, `/equip_item`, and `/unequip_item` saves, plus non-point-bearing slash `/inventory_move` and merchant-buy saves now keep their coordinate, authored use/equip-effect point delta + consumed or carried/equipped item state, carried-slot, or purchase state without overwriting that pre-retaliation point value, so a fresh `/phase_select` re-entry or reconnect rebuilds from the pre-retaliation point value plus any later owned use/equip delta until broader player-death persistence or respawn semantics are owned
+- when either the immediate retaliation tick or a delayed follow-up beat reaches that owner-side `0`-HP floor, the current slice now emits one self-only `GC DEAD(owner_vid)` before also clearing the stale engaged target with one self-only `GC TARGET(0, 0)`, and currently visible peers also receive one queued `GC DEAD(owner_vid)` while broader player-death semantics remain out of scope
+- when that same owner-side `0`-HP floor is reached while the engaged practice mob still remains alive, the dead owner also stops holding that mob's aggro-lite ownership gate, so another visible live session may freshly `TARGET` the same still-live mob without waiting for owner disconnect or mob death / respawn
+- once that retaliation floor has already reached `0`, later combat `TARGET` and normal `ATTACK` attempts from that same engaged owner against visible practice mobs also fail closed instead of continuing to reacquire or mutate runtime dummy HP before broader player-death semantics exist
+- once that retaliation floor has already reached `0`, later peer-originated exact-name `WHISPER` requests aimed at that same still-connected owner also fail closed before queued target delivery or a synthetic `WHISPER_TYPE_NOT_EXIST` fallback can run
+- once that retaliation floor has already reached `0`, later peer-originated `CHAT` requests with types `TALKING`, `PARTY`, `GUILD`, and `SHOUT` still return the live sender's ordinary self echo, but queued peer delivery skips that zero-HP owner recipient entirely under the current bootstrap chat-routing rules
+- once that retaliation floor has already reached `0`, later owner-side slash `/inventory_move` attempts also fail closed before carried-slot mutation can run
+- once that retaliation floor has already reached `0`, later owner-side slash `/equip_item` and `/unequip_item` attempts also fail closed before carried/equipped item movement, self appearance refresh, or template-backed point mutation can run
+- the runtime currently keeps at most one pending delayed follow-up beat at a time for that engaged owner/target pair, so accepted hits while one is already pending do not stack, accelerate, or reset the current cadence timer yet
+- if the owning live session disappears, clears target intent by movement / sync range loss, replaces target intent with a fresh `TARGET` on another visible practice mob, or the engaged actor dies / rebuilds before that delay expires, the queued follow-up beat fails closed, current cadence stops, and the abandoned still-live mob's aggro-lite gate is released immediately instead of leaving it orphan-locked forever
+- if operator/runtime mutation or bundle replacement removes a currently selected live practice mob outright, visible sessions still receive the ordinary static-actor `CHARACTER_DEL`, and any session that still had that mob selected also receives one queued self-only `GC TARGET(0, 0)` so stale target ownership does not survive the runtime-removal boundary
+- a same-socket `/quit`, `/logout`, or `/phase_select` now counts as that live-session disappearance boundary immediately in the current bootstrap slice, and abrupt session close does too: each path removes the owner from shared-world visibility, cancels any pending delayed follow-up beat, and releases the current aggro-lite target gate before any later disconnect or fresh bootstrap finishes; `/quit` still stays in `GAME` long enough to return its self `CHAT_TYPE_COMMAND quit` delivery, `/logout` continues to transition toward close, `/phase_select` returns to character select while any later bootstrap still requires a fresh `TARGET`, and close tears the session down without a compensating gameplay packet
+- that first gate still does **not** imply movement, pathing, pack AI, or a broader aggro system beyond this fixed-delay owner-only cadence
+
+## Success definition
+
+After this document lands, the repository should be able to say:
+- there is now one project-owned authored content seam for attackable non-player spawns: `spawn_groups`
+- the first spawn group is intentionally size `1`, stationary, and combat-profile driven
+- authored content now has a stable way to say which combatant should exist, where it should appear, and which `combat_profile` it should use
+- respawn ownership is no longer implied to come from ad hoc runtime registration; it is conceptually anchored to the authored spawn-group `ref`
+- one content-authored practice mob can now be imported through `spawn_groups`, fight using the owned `training_dummy` combat profile, rebuild after death through the existing server-driven respawn loop, reject fresh third-party `TARGET` attempts after its first accepted hit while that engaged owner still lives, proactively clear any stale preselected third-party target with one self-only `GC TARGET(0, 0)` when that same first hit establishes or preserves engagement, release that same gate again if retaliation kills the owner before the mob dies, apply one fixed same-target `250ms` normal-attack cadence gate, one immediate self-only owner HP decrement per accepted live hit, one sustained delayed self-only server-origin follow-up cadence at a time, runtime-only retaliation point-loss that does not yet persist across fresh `/phase_select` re-entry or reconnect and now also stays out of later position-only `MOVE` / `SYNC_POSITION` / transfer rebootstrap saves, successful slash `/use_item`, carried-slot `ITEM_USE`, `/equip_item`, and `/unequip_item` saves, plus non-point-bearing slash `/inventory_move` and merchant-buy saves while those helpers still persist coordinates, authored use/equip-effect point delta + consumed or carried/equipped item state, carried-slot state, or purchased item/gold state, self-only `GC DEAD(owner_vid)` plus self-only `GC TARGET(0, 0)` and one visible-peer `GC DEAD(owner_vid)` fanout when that retaliation floor reaches `0` HP, treat same-socket `/quit`, `/logout`, and `/phase_select` plus abrupt session close as immediate owner-disappearance boundaries for queued delayed retaliation + aggro release, also release the abandoned still-live mob immediately when movement / sync clears target intent or a fresh `TARGET` retargets another visible practice mob, close an already-open merchant window there with one self-only `GC::SHOP END`, and fail-closed owner-side combat `TARGET` / `ATTACK`, owner `MOVE` / `SYNC_POSITION`, owner static-actor `INTERACT`, owner merchant-buy attempts, owner slash `/use_item` and carried-slot `ITEM_USE`, `/inventory_move`, `/equip_item`, and `/unequip_item` attempts, owner pee...

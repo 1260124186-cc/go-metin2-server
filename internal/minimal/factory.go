@@ -1,0 +1,4187 @@
+package minimal
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MikelCalvo/go-metin2-server/internal/accountstore"
+	authflow "github.com/MikelCalvo/go-metin2-server/internal/auth"
+	"github.com/MikelCalvo/go-metin2-server/internal/authboot"
+	"github.com/MikelCalvo/go-metin2-server/internal/boot"
+	"github.com/MikelCalvo/go-metin2-server/internal/config"
+	contentbundle "github.com/MikelCalvo/go-metin2-server/internal/contentbundle"
+	gameflow "github.com/MikelCalvo/go-metin2-server/internal/game"
+	"github.com/MikelCalvo/go-metin2-server/internal/handshake"
+	"github.com/MikelCalvo/go-metin2-server/internal/interactionstore"
+	"github.com/MikelCalvo/go-metin2-server/internal/inventory"
+	itemcatalog "github.com/MikelCalvo/go-metin2-server/internal/itemstore"
+	loginflow "github.com/MikelCalvo/go-metin2-server/internal/login"
+	"github.com/MikelCalvo/go-metin2-server/internal/loginticket"
+	"github.com/MikelCalvo/go-metin2-server/internal/player"
+	authproto "github.com/MikelCalvo/go-metin2-server/internal/proto/auth"
+	chatproto "github.com/MikelCalvo/go-metin2-server/internal/proto/chat"
+	combatproto "github.com/MikelCalvo/go-metin2-server/internal/proto/combat"
+	"github.com/MikelCalvo/go-metin2-server/internal/proto/control"
+	interactproto "github.com/MikelCalvo/go-metin2-server/internal/proto/interact"
+	itemproto "github.com/MikelCalvo/go-metin2-server/internal/proto/item"
+	loginproto "github.com/MikelCalvo/go-metin2-server/internal/proto/login"
+	movep "github.com/MikelCalvo/go-metin2-server/internal/proto/move"
+	shopproto "github.com/MikelCalvo/go-metin2-server/internal/proto/shop"
+	worldproto "github.com/MikelCalvo/go-metin2-server/internal/proto/world"
+	"github.com/MikelCalvo/go-metin2-server/internal/securecipher"
+	"github.com/MikelCalvo/go-metin2-server/internal/service"
+	"github.com/MikelCalvo/go-metin2-server/internal/session"
+	"github.com/MikelCalvo/go-metin2-server/internal/staticstore"
+	"github.com/MikelCalvo/go-metin2-server/internal/warp"
+	worldentry "github.com/MikelCalvo/go-metin2-server/internal/worldentry"
+	"github.com/MikelCalvo/go-metin2-server/internal/worldruntime"
+)
+
+const (
+	StubLogin    = "mkmk"
+	StubPassword = "hunter2"
+)
+
+const bootstrapPlayerPointType uint8 = 1
+const bootstrapPlayerPointValueIndex = 1
+const bootstrapGoldPointType uint8 = 11
+const bootstrapPracticeMobRetaliationPointDelta int32 = -1
+const bootstrapNormalAttackCadenceWindow = 250 * time.Millisecond
+const bootstrapPracticeMobServerOriginRetaliationDelay = time.Second
+const bootstrapMapIndex uint32 = 1
+const bootstrapShinsooYonganStartX int32 = 469300
+const bootstrapShinsooYonganStartY int32 = 964200
+const legacyFakeStubMkmkWarX int32 = 1000
+const legacyFakeStubMkmkWarY int32 = 2000
+
+var (
+	ErrInvalidLegacyAddr                 = errors.New("invalid legacy addr")
+	ErrInvalidPublicAddr                 = errors.New("invalid public addr")
+	ErrInvalidVisibilityMode             = errors.New("invalid visibility mode")
+	ErrInvalidVisibilityRadius           = errors.New("invalid visibility radius")
+	ErrInvalidVisibilitySectorSize       = errors.New("invalid visibility sector size")
+	ErrInteractionDefinitionsUnavailable = errors.New("interaction definitions unavailable")
+	ErrInteractionDefinitionExists       = errors.New("interaction definition already exists")
+	ErrInteractionDefinitionNotFound     = errors.New("interaction definition not found")
+	ErrInteractionDefinitionReferenced   = errors.New("interaction definition referenced by static actor")
+	ErrContentBundleUnavailable          = errors.New("content bundle unavailable")
+)
+
+type loginKeyGenerator func() (uint32, error)
+
+type sharedWorldSessionRelocator func(mapIndex uint32, x int32, y int32) (RelocationPreview, bool)
+
+type bootstrapTransferTrigger struct {
+	SourceMapIndex uint32
+	SourceX        int32
+	SourceY        int32
+	TargetMapIndex uint32
+	TargetX        int32
+	TargetY        int32
+}
+
+type ConnectedCharacterSnapshot = worldruntime.ConnectedCharacterSnapshot
+
+type CharacterVisibilitySnapshot = worldruntime.CharacterVisibilitySnapshot
+
+type MapOccupancySnapshot = worldruntime.MapOccupancySnapshot
+
+type StaticActorSnapshot = worldruntime.StaticActorSnapshot
+
+type InteractionDefinition = interactionstore.Definition
+
+type InteractableStaticActorVisibilitySnapshot struct {
+	StaticActorSnapshot
+	Preview           string `json:"preview,omitempty"`
+	ResolutionFailure string `json:"resolution_failure,omitempty"`
+}
+
+type CharacterInteractionVisibilitySnapshot struct {
+	ConnectedCharacterSnapshot
+	VisibleInteractableStaticActors []InteractableStaticActorVisibilitySnapshot `json:"visible_interactable_static_actors"`
+}
+
+type InventoryItemSnapshot struct {
+	ID    uint64 `json:"id"`
+	Vnum  uint32 `json:"vnum"`
+	Count uint16 `json:"count"`
+	Slot  uint16 `json:"slot"`
+}
+
+type EquipmentItemSnapshot struct {
+	ID        uint64 `json:"id"`
+	Vnum      uint32 `json:"vnum"`
+	Count     uint16 `json:"count"`
+	EquipSlot string `json:"equip_slot"`
+}
+
+type CharacterInventorySnapshot struct {
+	Name      string                  `json:"name"`
+	Inventory []InventoryItemSnapshot `json:"inventory"`
+}
+
+type CharacterEquipmentSnapshot struct {
+	Name      string                  `json:"name"`
+	Equipment []EquipmentItemSnapshot `json:"equipment"`
+}
+
+type CharacterCurrencySnapshot struct {
+	Name string `json:"name"`
+	Gold uint64 `json:"gold"`
+}
+
+const (
+	staticActorInteractionFailureDefinitionNotFound     = "interaction_definition_not_found"
+	staticActorInteractionFailureUnsupportedKind        = "unsupported_interaction_kind"
+	staticActorInteractionFailureWarpDestinationInvalid = "warp_destination_invalid"
+	staticActorInteractionFailureWarpNotApplied         = "warp_not_applied"
+	staticActorInteractionCooldown                      = time.Second
+)
+
+type staticActorInteractionResolution struct {
+	Accepted   bool
+	Failure    string
+	TargetVID  uint32
+	Actor      StaticActorSnapshot
+	Definition InteractionDefinition
+	Delivery   *chatproto.ChatDeliveryPacket
+}
+
+type staticActorCombatTargetResolution struct {
+	Accepted        bool
+	Failure         string
+	TargetVID       uint32
+	SnapshotVersion uint64
+	Actor           StaticActorSnapshot
+	Packet          *combatproto.ServerTargetPacket
+}
+
+type staticActorCombatAttackResolution struct {
+	Accepted                    bool
+	Failure                     string
+	ActiveTargetVID             uint32
+	ActiveTargetSnapshotVersion uint64
+	RequestedTargetVID          uint32
+	Actor                       StaticActorSnapshot
+	Packet                      *combatproto.ServerTargetPacket
+	Frames                      [][]byte
+	ClearActiveTarget           bool
+}
+
+type merchantBuyContext struct {
+	TargetVID  uint32
+	Definition InteractionDefinition
+}
+
+type RuntimeConfigSnapshot struct {
+	LocalChannelID       uint8  `json:"local_channel_id"`
+	VisibilityMode       string `json:"visibility_mode"`
+	VisibilityRadius     int32  `json:"visibility_radius"`
+	VisibilitySectorSize int32  `json:"visibility_sector_size"`
+}
+
+type MapOccupancyChange = worldruntime.MapOccupancyChange
+
+type RelocationPreview = worldruntime.RelocationPreview
+
+type gameRuntime struct {
+	sessionFactory          service.SessionFactory
+	sharedWorld             *sharedWorldRegistry
+	staticStore             staticstore.Store
+	itemStore               itemcatalog.Store
+	interactionStore        interactionstore.Store
+	itemTemplates           map[uint32]itemcatalog.Template
+	liveCharacterMu         sync.RWMutex
+	liveCharacterNextID     uint64
+	liveCharactersByName    map[string]liveCharacterRegistration
+	interactionDefinitionMu sync.RWMutex
+	interactionDefinitions  map[string]interactionstore.Definition
+	staticActorMu           sync.Mutex
+	now                     func() time.Time
+}
+
+type liveCharacterStateSnapshot struct {
+	Name      string
+	Gold      uint64
+	Inventory []InventoryItemSnapshot
+	Equipment []EquipmentItemSnapshot
+}
+
+type liveCharacterStateSnapshotter func() (liveCharacterStateSnapshot, bool)
+
+type liveCharacterRegistration struct {
+	id          uint64
+	snapshotter liveCharacterStateSnapshotter
+}
+
+func NewGameRuntime(cfg config.Service) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggers(
+		cfg,
+		loginticket.NewFileStore(defaultTicketStoreDir()),
+		accountstore.NewFileStore(defaultAccountStoreDir()),
+		staticstore.NewFileStore(defaultStaticActorStorePath()),
+		interactionstore.NewFileStore(defaultInteractionStorePath()),
+		nil,
+	)
+}
+
+func (r *gameRuntime) SessionFactory() service.SessionFactory {
+	if r == nil {
+		return nil
+	}
+	return r.sessionFactory
+}
+
+func (r *gameRuntime) BroadcastNotice(message string) int {
+	if r == nil || r.sharedWorld == nil {
+		return 0
+	}
+	return r.sharedWorld.EnqueueSystemNotice(message)
+}
+
+func (r *gameRuntime) flushReadyStaticActorRespawns() {
+	if r == nil || r.sharedWorld == nil {
+		return
+	}
+	r.sharedWorld.FlushReadyStaticActorRespawns()
+}
+
+func (r *gameRuntime) RelocateCharacter(name string, mapIndex uint32, x int32, y int32) bool {
+	_, ok := r.TransferCharacter(name, mapIndex, x, y)
+	return ok
+}
+
+func (r *gameRuntime) TransferCharacter(name string, mapIndex uint32, x int32, y int32) (RelocationPreview, bool) {
+	if r == nil || r.sharedWorld == nil {
+		return RelocationPreview{}, false
+	}
+	return r.sharedWorld.TransferCharacter(name, mapIndex, x, y)
+}
+
+func (r *gameRuntime) PreviewRelocation(name string, mapIndex uint32, x int32, y int32) (RelocationPreview, bool) {
+	if r == nil || r.sharedWorld == nil {
+		return RelocationPreview{}, false
+	}
+	return r.sharedWorld.PreviewRelocation(name, mapIndex, x, y)
+}
+
+func (r *gameRuntime) ConnectedCharacters() []ConnectedCharacterSnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return nil
+	}
+	return r.sharedWorld.ConnectedCharacters()
+}
+
+func (r *gameRuntime) CharacterVisibility() []CharacterVisibilitySnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return nil
+	}
+	return r.sharedWorld.CharacterVisibility()
+}
+
+func (r *gameRuntime) InteractionVisibility() []CharacterInteractionVisibilitySnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return nil
+	}
+	base := r.sharedWorld.InteractionVisibility()
+	out := make([]CharacterInteractionVisibilitySnapshot, 0, len(base))
+	for _, entry := range base {
+		resolved := make([]InteractableStaticActorVisibilitySnapshot, 0, len(entry.VisibleInteractableStaticActors))
+		for _, actor := range entry.VisibleInteractableStaticActors {
+			resolvedActor := InteractableStaticActorVisibilitySnapshot{StaticActorSnapshot: actor}
+			definition, ok := r.ResolveInteractionDefinition(actor.InteractionKind, actor.InteractionRef)
+			if !ok {
+				resolvedActor.ResolutionFailure = staticActorInteractionFailureDefinitionNotFound
+				resolved = append(resolved, resolvedActor)
+				continue
+			}
+			preview, ok := r.interactionDefinitionPreview(actor.Name, definition)
+			if !ok {
+				resolvedActor.ResolutionFailure = staticActorInteractionFailureUnsupportedKind
+				resolved = append(resolved, resolvedActor)
+				continue
+			}
+			resolvedActor.Preview = compactInteractionPreview(preview)
+			resolved = append(resolved, resolvedActor)
+		}
+		out = append(out, CharacterInteractionVisibilitySnapshot{ConnectedCharacterSnapshot: entry.ConnectedCharacterSnapshot, VisibleInteractableStaticActors: resolved})
+	}
+	return out
+}
+
+func (r *gameRuntime) MapOccupancy() []MapOccupancySnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return nil
+	}
+	return r.sharedWorld.MapOccupancy()
+}
+
+func (r *gameRuntime) RuntimeConfigSnapshot() RuntimeConfigSnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return RuntimeConfigSnapshot{}
+	}
+	topology := r.sharedWorld.topology
+	snapshot := RuntimeConfigSnapshot{
+		LocalChannelID: topology.LocalChannelID(),
+		VisibilityMode: "whole_map",
+	}
+	switch policy := topology.VisibilityPolicy().(type) {
+	case worldruntime.RadiusVisibilityPolicy:
+		snapshot.VisibilityMode = "radius"
+		snapshot.VisibilityRadius = policy.Radius
+		snapshot.VisibilitySectorSize = policy.SectorSize
+	case worldruntime.WholeMapVisibilityPolicy:
+		// keep defaults
+	default:
+		snapshot.VisibilityMode = "custom"
+	}
+	return snapshot
+}
+
+func (r *gameRuntime) InventorySnapshot(name string) (CharacterInventorySnapshot, bool) {
+	state, ok := r.liveCharacterState(name)
+	if !ok {
+		return CharacterInventorySnapshot{}, false
+	}
+	return CharacterInventorySnapshot{
+		Name:      state.Name,
+		Inventory: append([]InventoryItemSnapshot(nil), state.Inventory...),
+	}, true
+}
+
+func (r *gameRuntime) EquipmentSnapshot(name string) (CharacterEquipmentSnapshot, bool) {
+	state, ok := r.liveCharacterState(name)
+	if !ok {
+		return CharacterEquipmentSnapshot{}, false
+	}
+	return CharacterEquipmentSnapshot{
+		Name:      state.Name,
+		Equipment: append([]EquipmentItemSnapshot(nil), state.Equipment...),
+	}, true
+}
+
+func (r *gameRuntime) CurrencySnapshot(name string) (CharacterCurrencySnapshot, bool) {
+	state, ok := r.liveCharacterState(name)
+	if !ok {
+		return CharacterCurrencySnapshot{}, false
+	}
+	return CharacterCurrencySnapshot{Name: state.Name, Gold: state.Gold}, true
+}
+
+func (r *gameRuntime) registerLiveCharacterSnapshotter(name string, snapshotter liveCharacterStateSnapshotter) uint64 {
+	if r == nil || snapshotter == nil {
+		return 0
+	}
+	name = normalizeLiveCharacterName(name)
+	if name == "" {
+		return 0
+	}
+	r.liveCharacterMu.Lock()
+	defer r.liveCharacterMu.Unlock()
+	if r.liveCharactersByName == nil {
+		r.liveCharactersByName = make(map[string]liveCharacterRegistration)
+	}
+	r.liveCharacterNextID++
+	registrationID := r.liveCharacterNextID
+	r.liveCharactersByName[name] = liveCharacterRegistration{id: registrationID, snapshotter: snapshotter}
+	return registrationID
+}
+
+func (r *gameRuntime) unregisterLiveCharacterSnapshotter(name string, registrationID uint64) {
+	if r == nil || registrationID == 0 {
+		return
+	}
+	name = normalizeLiveCharacterName(name)
+	if name == "" {
+		return
+	}
+	r.liveCharacterMu.Lock()
+	defer r.liveCharacterMu.Unlock()
+	registration, ok := r.liveCharactersByName[name]
+	if !ok || registration.id != registrationID {
+		return
+	}
+	delete(r.liveCharactersByName, name)
+	if len(r.liveCharactersByName) == 0 {
+		r.liveCharactersByName = nil
+	}
+}
+
+func (r *gameRuntime) liveCharacterState(name string) (liveCharacterStateSnapshot, bool) {
+	if r == nil {
+		return liveCharacterStateSnapshot{}, false
+	}
+	name = normalizeLiveCharacterName(name)
+	if name == "" {
+		return liveCharacterStateSnapshot{}, false
+	}
+	r.liveCharacterMu.RLock()
+	registration, ok := r.liveCharactersByName[name]
+	r.liveCharacterMu.RUnlock()
+	if !ok || registration.snapshotter == nil {
+		return liveCharacterStateSnapshot{}, false
+	}
+	return registration.snapshotter()
+}
+
+func normalizeLiveCharacterName(name string) string {
+	return strings.TrimSpace(name)
+}
+
+func buildLiveCharacterStateSnapshot(character loginticket.Character) liveCharacterStateSnapshot {
+	state := liveCharacterStateSnapshot{
+		Name:      character.Name,
+		Gold:      character.Gold,
+		Inventory: make([]InventoryItemSnapshot, 0, len(character.Inventory)),
+		Equipment: make([]EquipmentItemSnapshot, 0, len(character.Equipment)),
+	}
+	for _, item := range character.Inventory {
+		state.Inventory = append(state.Inventory, InventoryItemSnapshot{
+			ID:    item.ID,
+			Vnum:  item.Vnum,
+			Count: item.Count,
+			Slot:  uint16(item.Slot),
+		})
+	}
+	for _, item := range character.Equipment {
+		state.Equipment = append(state.Equipment, EquipmentItemSnapshot{
+			ID:        item.ID,
+			Vnum:      item.Vnum,
+			Count:     item.Count,
+			EquipSlot: item.EquipSlot.String(),
+		})
+	}
+	return state
+}
+
+func (r *gameRuntime) RegisterStaticActor(name string, mapIndex uint32, x int32, y int32, raceNum uint32) (StaticActorSnapshot, bool) {
+	return r.RegisterStaticActorWithInteractionAndCombatProfile(name, mapIndex, x, y, raceNum, "", "", "")
+}
+
+func (r *gameRuntime) RegisterStaticActorWithInteraction(name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string) (StaticActorSnapshot, bool) {
+	return r.RegisterStaticActorWithInteractionAndCombatProfile(name, mapIndex, x, y, raceNum, interactionKind, interactionRef, "")
+}
+
+func (r *gameRuntime) RegisterStaticActorWithInteractionAndCombatProfile(name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string, combatProfile string) (StaticActorSnapshot, bool) {
+	return r.registerStaticActorWithInteractionCombatProfileAndSpawnGroupRef(name, mapIndex, x, y, raceNum, interactionKind, interactionRef, combatProfile, "")
+}
+
+func (r *gameRuntime) registerStaticActorWithInteractionCombatProfileAndSpawnGroupRef(name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string, combatProfile string, spawnGroupRef string) (StaticActorSnapshot, bool) {
+	if r == nil || r.sharedWorld == nil {
+		return StaticActorSnapshot{}, false
+	}
+	name = strings.TrimSpace(name)
+	interactionKind = strings.TrimSpace(interactionKind)
+	interactionRef = strings.TrimSpace(interactionRef)
+	combatProfile = strings.TrimSpace(combatProfile)
+	spawnGroupRef = strings.TrimSpace(spawnGroupRef)
+	if name == "" || mapIndex == 0 || raceNum == 0 || !worldruntime.ValidStaticActorInteractionMetadata(interactionKind, interactionRef) || !r.interactionDefinitionExists(interactionKind, interactionRef) || !worldruntime.ValidStaticActorCombatProfile(combatProfile) || !worldruntime.ValidStaticActorSpawnGroupRef(spawnGroupRef) {
+		return StaticActorSnapshot{}, false
+	}
+	if spawnGroupRef != "" && (combatProfile == "" || interactionKind != "" || interactionRef != "") {
+		return StaticActorSnapshot{}, false
+	}
+
+	r.staticActorMu.Lock()
+	defer r.staticActorMu.Unlock()
+
+	current := r.sharedWorld.StaticActors()
+	nextEntityID := r.sharedWorld.NextStaticActorEntityID()
+	if nextEntityID == 0 {
+		return StaticActorSnapshot{}, false
+	}
+	target := appendStaticActorSnapshot(current, StaticActorSnapshot{EntityID: nextEntityID, Name: name, MapIndex: mapIndex, X: x, Y: y, RaceNum: raceNum, CombatProfile: combatProfile, InteractionKind: interactionKind, InteractionRef: interactionRef, SpawnGroupRef: spawnGroupRef})
+	if !r.persistStaticActorSnapshot(target) {
+		return StaticActorSnapshot{}, false
+	}
+	registered, ok := r.sharedWorld.registerStaticActor(nextEntityID, name, mapIndex, x, y, raceNum, interactionKind, interactionRef, combatProfile, spawnGroupRef)
+	if !ok {
+		_ = r.persistStaticActorSnapshot(current)
+		return StaticActorSnapshot{}, false
+	}
+	return registered, true
+}
+
+func (r *gameRuntime) UpdateStaticActor(entityID uint64, name string, mapIndex uint32, x int32, y int32, raceNum uint32) (StaticActorSnapshot, bool) {
+	return r.UpdateStaticActorWithInteractionAndCombatProfile(entityID, name, mapIndex, x, y, raceNum, "", "", "")
+}
+
+func (r *gameRuntime) UpdateStaticActorWithInteraction(entityID uint64, name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string) (StaticActorSnapshot, bool) {
+	return r.UpdateStaticActorWithInteractionAndCombatProfile(entityID, name, mapIndex, x, y, raceNum, interactionKind, interactionRef, "")
+}
+
+func (r *gameRuntime) UpdateStaticActorWithInteractionAndCombatProfile(entityID uint64, name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string, combatProfile string) (StaticActorSnapshot, bool) {
+	return r.updateStaticActorWithInteractionCombatProfileAndSpawnGroupRef(entityID, name, mapIndex, x, y, raceNum, interactionKind, interactionRef, combatProfile, "")
+}
+
+func (r *gameRuntime) updateStaticActorWithInteractionCombatProfileAndSpawnGroupRef(entityID uint64, name string, mapIndex uint32, x int32, y int32, raceNum uint32, interactionKind string, interactionRef string, combatProfile string, spawnGroupRef string) (StaticActorSnapshot, bool) {
+	if r == nil || r.sharedWorld == nil || entityID == 0 {
+		return StaticActorSnapshot{}, false
+	}
+	name = strings.TrimSpace(name)
+	interactionKind = strings.TrimSpace(interactionKind)
+	interactionRef = strings.TrimSpace(interactionRef)
+	combatProfile = strings.TrimSpace(combatProfile)
+	spawnGroupRef = strings.TrimSpace(spawnGroupRef)
+	if name == "" || mapIndex == 0 || raceNum == 0 || !worldruntime.ValidStaticActorInteractionMetadata(interactionKind, interactionRef) || !r.interactionDefinitionExists(interactionKind, interactionRef) || !worldruntime.ValidStaticActorCombatProfile(combatProfile) || !worldruntime.ValidStaticActorSpawnGroupRef(spawnGroupRef) {
+		return StaticActorSnapshot{}, false
+	}
+	if spawnGroupRef != "" && (combatProfile == "" || interactionKind != "" || interactionRef != "") {
+		return StaticActorSnapshot{}, false
+	}
+
+	r.staticActorMu.Lock()
+	defer r.staticActorMu.Unlock()
+
+	current := r.sharedWorld.StaticActors()
+	idx := staticActorSnapshotIndex(current, entityID)
+	if idx == -1 {
+		return StaticActorSnapshot{}, false
+	}
+	target := cloneStaticActorSnapshots(current)
+	target[idx] = StaticActorSnapshot{EntityID: entityID, Name: name, MapIndex: mapIndex, X: x, Y: y, RaceNum: raceNum, CombatProfile: combatProfile, InteractionKind: interactionKind, InteractionRef: interactionRef, SpawnGroupRef: spawnGroupRef}
+	if !r.persistStaticActorSnapshot(target) {
+		return StaticActorSnapshot{}, false
+	}
+	updated, ok := r.sharedWorld.updateStaticActor(entityID, name, mapIndex, x, y, raceNum, interactionKind, interactionRef, combatProfile, spawnGroupRef)
+	if !ok {
+		_ = r.persistStaticActorSnapshot(current)
+		return StaticActorSnapshot{}, false
+	}
+	return updated, true
+}
+
+func (r *gameRuntime) StaticActors() []StaticActorSnapshot {
+	if r == nil || r.sharedWorld == nil {
+		return nil
+	}
+	return r.sharedWorld.StaticActors()
+}
+
+func (r *gameRuntime) RemoveStaticActor(entityID uint64) (StaticActorSnapshot, bool) {
+	if r == nil || r.sharedWorld == nil {
+		return StaticActorSnapshot{}, false
+	}
+
+	r.staticActorMu.Lock()
+	defer r.staticActorMu.Unlock()
+
+	current := r.sharedWorld.StaticActors()
+	idx := staticActorSnapshotIndex(current, entityID)
+	if idx == -1 {
+		return StaticActorSnapshot{}, false
+	}
+	target := append(cloneStaticActorSnapshots(current[:idx]), cloneStaticActorSnapshots(current[idx+1:])...)
+	if !r.persistStaticActorSnapshot(target) {
+		return StaticActorSnapshot{}, false
+	}
+	removed, ok := r.sharedWorld.RemoveStaticActor(entityID)
+	if !ok {
+		_ = r.persistStaticActorSnapshot(current)
+		return StaticActorSnapshot{}, false
+	}
+	return removed, true
+}
+
+func NewAuthSessionFactory() service.SessionFactory {
+	return newAuthSessionFactoryWithAccountStore(
+		loginticket.NewFileStore(defaultTicketStoreDir()),
+		accountstore.NewFileStore(defaultAccountStoreDir()),
+		randomLoginKey,
+	)
+}
+
+func newAuthSessionFactory(store loginticket.Store, generateLoginKey loginKeyGenerator) service.SessionFactory {
+	return newAuthSessionFactoryWithAccountStore(store, nil, generateLoginKey)
+}
+
+func newAuthSessionFactoryWithAccountStore(store loginticket.Store, accounts accountstore.Store, generateLoginKey loginKeyGenerator) service.SessionFactory {
+	if store == nil {
+		store = loginticket.NewFileStore(defaultTicketStoreDir())
+	}
+	if generateLoginKey == nil {
+		generateLoginKey = randomLoginKey
+	}
+
+	return func() service.SessionFlow {
+		return authboot.NewFlow(authboot.Config{
+			Handshake: handshake.Config{
+				SecureSession: securecipher.NewServerSession(securecipher.ServerConfig{
+					Random:     rand.Reader,
+					ServerTime: currentServerTimeMillis,
+				}),
+			},
+			Auth: authflow.Config{
+				Authenticate: func(packet authproto.Login3Packet) authflow.Result {
+					if packet.Login != StubLogin || packet.Password != StubPassword {
+						return authflow.Result{Accepted: false, FailureStatus: "WRONGPWD"}
+					}
+
+					account, ok := loadOrCreateAccount(accounts, packet.Login)
+					if !ok {
+						return authflow.Result{Accepted: false, FailureStatus: "FAILED"}
+					}
+					loginKey, ok := issueLoginTicket(store, account.Login, account.Empire, account.Characters, generateLoginKey)
+					if !ok {
+						return authflow.Result{Accepted: false, FailureStatus: "FAILED"}
+					}
+
+					return authflow.Result{Accepted: true, LoginKey: loginKey}
+				},
+			},
+		})
+	}
+}
+
+func NewGameSessionFactory(cfg config.Service) (service.SessionFactory, error) {
+	runtime, err := newGameRuntimeWithAccountStore(
+		cfg,
+		loginticket.NewFileStore(defaultTicketStoreDir()),
+		accountstore.NewFileStore(defaultAccountStoreDir()),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return runtime.SessionFactory(), nil
+}
+
+func newGameSessionFactory(cfg config.Service, store loginticket.Store) (service.SessionFactory, error) {
+	runtime, err := newGameRuntimeWithAccountStore(cfg, store, nil)
+	if err != nil {
+		return nil, err
+	}
+	return runtime.SessionFactory(), nil
+}
+
+func newGameSessionFactoryWithAccountStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store) (service.SessionFactory, error) {
+	runtime, err := newGameRuntimeWithAccountStore(cfg, store, accounts)
+	if err != nil {
+		return nil, err
+	}
+	return runtime.SessionFactory(), nil
+}
+
+func newGameRuntimeWithAccountStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, nil, nil, nil, nil)
+}
+
+func newGameRuntimeWithAccountStoreAndStaticStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store, staticActors staticstore.Store) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, staticActors, nil, nil, nil)
+}
+
+func newGameRuntimeWithAccountStoreAndInteractionStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store, interactions interactionstore.Store) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, nil, interactions, nil, nil)
+}
+
+func newGameRuntimeWithAccountStoreAndInteractionAndItemStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store, interactions interactionstore.Store, items itemcatalog.Store) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, nil, interactions, items, nil)
+}
+
+func newGameRuntimeWithAccountStoreAndContentStores(cfg config.Service, store loginticket.Store, accounts accountstore.Store, staticActors staticstore.Store, interactions interactionstore.Store) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, staticActors, interactions, nil, nil)
+}
+
+func bootstrapTopologyFromConfig(cfg config.Service) (worldruntime.BootstrapTopology, error) {
+	topology := worldruntime.NewBootstrapTopology(0)
+	mode := strings.TrimSpace(strings.ToLower(cfg.VisibilityMode))
+	mode = strings.ReplaceAll(mode, "-", "_")
+	if mode == "" {
+		mode = "whole_map"
+	}
+
+	switch mode {
+	case "whole_map":
+		return topology.WithWholeMapVisibilityPolicy(), nil
+	case "radius":
+		if cfg.VisibilityRadius <= 0 {
+			return worldruntime.BootstrapTopology{}, ErrInvalidVisibilityRadius
+		}
+		if cfg.VisibilitySectorSize <= 0 {
+			return worldruntime.BootstrapTopology{}, ErrInvalidVisibilitySectorSize
+		}
+		return topology.WithRadiusVisibilityPolicy(cfg.VisibilityRadius, cfg.VisibilitySectorSize), nil
+	default:
+		return worldruntime.BootstrapTopology{}, ErrInvalidVisibilityMode
+	}
+}
+
+func newGameRuntimeWithAccountStoreAndTransferTriggers(cfg config.Service, store loginticket.Store, accounts accountstore.Store, transferTriggers []bootstrapTransferTrigger) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggers(cfg, store, accounts, nil, nil, transferTriggers)
+}
+
+func newGameRuntimeWithStoresAndTransferTriggers(cfg config.Service, store loginticket.Store, accounts accountstore.Store, staticActors staticstore.Store, interactions interactionstore.Store, transferTriggers []bootstrapTransferTrigger) (*gameRuntime, error) {
+	return newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg, store, accounts, staticActors, interactions, nil, transferTriggers)
+}
+
+func newGameRuntimeWithStoresAndTransferTriggersAndItemStore(cfg config.Service, store loginticket.Store, accounts accountstore.Store, staticActors staticstore.Store, interactions interactionstore.Store, items itemcatalog.Store, transferTriggers []bootstrapTransferTrigger) (*gameRuntime, error) {
+	advertisedPort, err := parsePort(cfg.LegacyAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	advertisedAddr, err := parseIPv4(cfg.PublicAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	topology, err := bootstrapTopologyFromConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if store == nil {
+		store = loginticket.NewFileStore(defaultTicketStoreDir())
+	}
+	if items == nil {
+		items = itemcatalog.NewFileStore(defaultItemTemplateStorePath())
+	}
+	sharedWorld := newSharedWorldRegistryWithTopology(topology)
+	runtime := &gameRuntime{
+		sharedWorld:          sharedWorld,
+		staticStore:          staticActors,
+		itemStore:            items,
+		interactionStore:     interactions,
+		liveCharactersByName: make(map[string]liveCharacterRegistration),
+		now:                  time.Now,
+	}
+	sharedWorld.now = func() time.Time {
+		if runtime != nil && runtime.now != nil {
+			return runtime.now()
+		}
+		return time.Now()
+	}
+	if err := runtime.loadItemTemplates(); err != nil {
+		return nil, err
+	}
+	if err := runtime.loadInteractionDefinitions(); err != nil {
+		return nil, err
+	}
+	if err := runtime.loadPersistedStaticActors(); err != nil {
+		return nil, err
+	}
+	transferTriggers = cloneBootstrapTransferTriggers(transferTriggers)
+
+	runtime.sessionFactory = func() service.SessionFlow {
+		var sessionTicket loginticket.Ticket
+		var hasTicket bool
+		var selectedIndex uint8
+		var hasSelected bool
+		var selectedPlayer *player.Runtime
+		var stateMu sync.Mutex
+		var liveCharacterRegistrationName string
+		var liveCharacterRegistrationID uint64
+		pending := newPendingServerFrames()
+		var sharedWorldID uint64
+		var joinedSharedWorld bool
+		var activeCombatTargetVID uint32
+		var activeCombatTargetSnapshotVersion uint64
+		var nextAllowedNormalAttackAt time.Time
+		var pendingPracticeMobServerOriginRetaliation bool
+		var pendingPracticeMobServerOriginRetaliationAt time.Time
+		var pendingPracticeMobServerOriginRetaliationTargetVID uint32
+		var pendingPracticeMobServerOriginRetaliationSnapshotVersion uint64
+		var issuedPracticeMobServerOriginRetaliationSnapshotVersion uint64
+		var activeMerchantBuy merchantBuyContext
+		var hasActiveMerchantBuy bool
+		interactionCooldowns := make(map[uint32]time.Time)
+		sessionNow := func() time.Time {
+			if runtime != nil && runtime.now != nil {
+				return runtime.now()
+			}
+			return time.Now()
+		}
+		interactionNow := func() time.Time {
+			return sessionNow()
+		}
+		interactionOnCooldown := func(targetVID uint32) bool {
+			until, ok := interactionCooldowns[targetVID]
+			return ok && interactionNow().Before(until)
+		}
+		markInteractionCooldown := func(targetVID uint32) {
+			if targetVID == 0 {
+				return
+			}
+			interactionCooldowns[targetVID] = interactionNow().Add(staticActorInteractionCooldown)
+		}
+		clearActiveMerchantBuy := func() {
+			activeMerchantBuy = merchantBuyContext{}
+			hasActiveMerchantBuy = false
+		}
+		appendPostFloorMerchantCloseFrame := func(frames [][]byte, clearTarget bool) [][]byte {
+			if !clearTarget || !hasActiveMerchantBuy || activeMerchantBuy.TargetVID == 0 {
+				return frames
+			}
+			clearActiveMerchantBuy()
+			return append(frames, shopproto.EncodeServerEnd())
+		}
+		prependMerchantCloseFrame := func(frames [][]byte) [][]byte {
+			if !hasActiveMerchantBuy || activeMerchantBuy.TargetVID == 0 {
+				return frames
+			}
+			clearActiveMerchantBuy()
+			return append([][]byte{shopproto.EncodeServerEnd()}, frames...)
+		}
+		prependTransferMerchantCloseFrame := func(frames [][]byte, rebootstrap bool) [][]byte {
+			if !rebootstrap {
+				return frames
+			}
+			return prependMerchantCloseFrame(frames)
+		}
+		clearActiveCombatTarget := func() {
+			activeCombatTargetVID = 0
+			activeCombatTargetSnapshotVersion = 0
+			nextAllowedNormalAttackAt = time.Time{}
+			pendingPracticeMobServerOriginRetaliation = false
+			pendingPracticeMobServerOriginRetaliationAt = time.Time{}
+			pendingPracticeMobServerOriginRetaliationTargetVID = 0
+			pendingPracticeMobServerOriginRetaliationSnapshotVersion = 0
+			issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+			if sharedWorld != nil && sharedWorldID != 0 {
+				sharedWorld.ClearSessionCombatTarget(sharedWorldID)
+				sharedWorld.ClearStaticActorCombatEngagementsBySubject(sharedWorldID)
+			}
+		}
+		clearPendingPracticeMobServerOriginRetaliation := func() {
+			pendingPracticeMobServerOriginRetaliation = false
+			pendingPracticeMobServerOriginRetaliationAt = time.Time{}
+			pendingPracticeMobServerOriginRetaliationTargetVID = 0
+			pendingPracticeMobServerOriginRetaliationSnapshotVersion = 0
+		}
+		resetPracticeMobServerOriginRetaliationState := func() {
+			clearPendingPracticeMobServerOriginRetaliation()
+			issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+		}
+		scheduleFirstPracticeMobServerOriginRetaliation := func(targetVID uint32, snapshotVersion uint64) {
+			if targetVID == 0 || snapshotVersion == 0 || issuedPracticeMobServerOriginRetaliationSnapshotVersion == snapshotVersion {
+				return
+			}
+			now := sessionNow()
+			pendingPracticeMobServerOriginRetaliation = true
+			pendingPracticeMobServerOriginRetaliationAt = now.Add(bootstrapPracticeMobServerOriginRetaliationDelay)
+			pendingPracticeMobServerOriginRetaliationTargetVID = targetVID
+			pendingPracticeMobServerOriginRetaliationSnapshotVersion = snapshotVersion
+			issuedPracticeMobServerOriginRetaliationSnapshotVersion = snapshotVersion
+		}
+		var flushPendingPracticeMobServerOriginRetaliation func(pending *pendingServerFrames)
+		enqueueCombatTargetClear := func() {
+			pending.Enqueue([][]byte{combatproto.EncodeServerClearTarget()})
+		}
+		clearInvalidActiveCombatTargetAfterMovement := func() {
+			if activeCombatTargetVID == 0 || runtime == nil || !joinedSharedWorld || sharedWorldID == 0 || sharedWorld == nil || !sharedWorld.HasLiveSession(sharedWorldID) {
+				return
+			}
+			resolution := runtime.resolveStaticActorCombatTarget(sharedWorldID, activeCombatTargetVID)
+			if resolution.Accepted && resolution.Packet != nil && resolution.Packet.TargetVID == activeCombatTargetVID {
+				return
+			}
+			clearActiveCombatTarget()
+			enqueueCombatTargetClear()
+		}
+		clearInvalidActiveMerchantBuyAfterMovement := func() {
+			if !hasActiveMerchantBuy || activeMerchantBuy.TargetVID == 0 || runtime == nil || !joinedSharedWorld || sharedWorldID == 0 || sharedWorld == nil || !sharedWorld.HasLiveSession(sharedWorldID) {
+				return
+			}
+			resolution := runtime.resolveStaticActorInteraction(sharedWorldID, activeMerchantBuy.TargetVID)
+			if resolution.Accepted && resolution.Definition.Kind == interactionstore.KindShopPreview && reflect.DeepEqual(activeMerchantBuy.Definition, resolution.Definition) {
+				return
+			}
+			clearActiveMerchantBuy()
+			pending.Enqueue([][]byte{shopproto.EncodeServerEnd()})
+		}
+		clearLiveCharacterRegistration := func() {
+			if liveCharacterRegistrationID == 0 {
+				return
+			}
+			runtime.unregisterLiveCharacterSnapshotter(liveCharacterRegistrationName, liveCharacterRegistrationID)
+			liveCharacterRegistrationName = ""
+			liveCharacterRegistrationID = 0
+		}
+		refreshLiveCharacterRegistration := func() {
+			clearLiveCharacterRegistration()
+			if runtime == nil || !hasSelected || selectedPlayer == nil {
+				return
+			}
+			selected := selectedPlayer.LiveCharacter()
+			if selected.ID == 0 {
+				return
+			}
+			name := normalizeLiveCharacterName(selected.Name)
+			if name == "" {
+				return
+			}
+			liveCharacterRegistrationName = name
+			liveCharacterRegistrationID = runtime.registerLiveCharacterSnapshotter(name, func() (liveCharacterStateSnapshot, bool) {
+				stateMu.Lock()
+				defer stateMu.Unlock()
+				if !hasSelected || selectedPlayer == nil {
+					return liveCharacterStateSnapshot{}, false
+				}
+				current := selectedPlayer.LiveCharacter()
+				if current.ID == 0 || normalizeLiveCharacterName(current.Name) != name {
+					return liveCharacterStateSnapshot{}, false
+				}
+				return buildLiveCharacterStateSnapshot(current), true
+			})
+		}
+		refreshSelectedPlayerFromAccountSnapshot := func() bool {
+			if accounts == nil {
+				return true
+			}
+			if !hasTicket || !hasSelected {
+				return false
+			}
+			account, ok := loadOrCreateAccount(accounts, sessionTicket.Login)
+			if !ok {
+				selectedPlayer = nil
+				clearLiveCharacterRegistration()
+				return false
+			}
+			sessionTicket.Empire = account.Empire
+			sessionTicket.Characters = cloneCharacters(account.Characters)
+			if int(selectedIndex) >= len(sessionTicket.Characters) {
+				selectedPlayer = nil
+				clearLiveCharacterRegistration()
+				return false
+			}
+			selected := sessionTicket.Characters[selectedIndex]
+			if selected.ID == 0 {
+				selectedPlayer = nil
+				clearLiveCharacterRegistration()
+				return false
+			}
+			if selectedPlayer == nil {
+				selectedPlayer = player.NewRuntime(selected, player.SessionLink{Login: sessionTicket.Login, CharacterIndex: selectedIndex})
+			} else {
+				selectedPlayer.ApplyPersistedSnapshot(selected)
+			}
+			refreshLiveCharacterRegistration()
+			return true
+		}
+		currentSelectedPlayer := func() (*player.Runtime, bool) {
+			if !hasTicket || !hasSelected || int(selectedIndex) >= len(sessionTicket.Characters) {
+				return nil, false
+			}
+			if !joinedSharedWorld && !refreshSelectedPlayerFromAccountSnapshot() {
+				return nil, false
+			}
+			if selectedPlayer != nil {
+				return selectedPlayer, true
+			}
+			selected := sessionTicket.Characters[selectedIndex]
+			if selected.ID == 0 {
+				return nil, false
+			}
+			selectedPlayer = player.NewRuntime(selected, player.SessionLink{Login: sessionTicket.Login, CharacterIndex: selectedIndex})
+			refreshLiveCharacterRegistration()
+			return selectedPlayer, true
+		}
+		selectedPlayerAtBootstrapHPFloor := func(selected *player.Runtime) bool {
+			if selected == nil {
+				return false
+			}
+			return selected.LiveCharacter().Points[bootstrapPlayerPointValueIndex] <= 0
+		}
+		ownsLiveSharedWorldSession := func() bool {
+			return joinedSharedWorld && sharedWorldID != 0 && sharedWorld.HasLiveSession(sharedWorldID)
+		}
+		applySelectedCharacterTransfer := func(mapIndex uint32, x int32, y int32, rebootstrap bool) (RelocationPreview, [][]byte, bool) {
+			selectedPlayer, ok := currentSelectedPlayer()
+			if !ok || !joinedSharedWorld || sharedWorldID == 0 {
+				return RelocationPreview{}, nil, false
+			}
+			selected := selectedPlayer.PersistedSnapshot()
+			selectedLink := selectedPlayer.SessionLink()
+			buildUpdatedSelection := func(updated loginticket.Character) ([]loginticket.Character, loginticket.Character, loginticket.Character, bool) {
+				updatedPersisted := selectedPlayer.PersistedSnapshot()
+				updatedLive := selectedPlayer.LiveCharacter()
+				if updatedPersisted.ID == 0 || updatedLive.ID == 0 {
+					return nil, loginticket.Character{}, loginticket.Character{}, false
+				}
+				updatedPersisted.MapIndex = updated.MapIndex
+				updatedPersisted.X = updated.X
+				updatedPersisted.Y = updated.Y
+				updatedLive.MapIndex = updated.MapIndex
+				updatedLive.X = updated.X
+				updatedLive.Y = updated.Y
+				updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedLink.CharacterIndex, updatedPersisted)
+				if !ok {
+					return nil, loginticket.Character{}, loginticket.Character{}, false
+				}
+				return updatedCharacters, updatedPersisted, updatedLive, true
+			}
+			var transferResult RelocationPreview
+			var transferFrames [][]byte
+			transferFlow := warp.NewFlow(warp.Config{
+				Persist: func(updated loginticket.Character) bool {
+					updatedCharacters, _, _, ok := buildUpdatedSelection(updated)
+					if !ok {
+						return false
+					}
+					return saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, updatedCharacters)
+				},
+				Rollback: func(previous loginticket.Character) bool {
+					return saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, sessionTicket.Characters)
+				},
+				Commit: func(updated loginticket.Character) (warp.Result, bool) {
+					updatedCharacters, updatedPersisted, updatedLive, ok := buildUpdatedSelection(updated)
+					if !ok {
+						return warp.Result{}, false
+					}
+					if rebootstrap {
+						bootstrapFrames, err := worldentry.BuildBootstrapFrames(updatedLive)
+						if err != nil {
+							return warp.Result{}, false
+						}
+						transferPreview, originFrames, ok := sharedWorld.TransferWithOriginFrames(sharedWorldID, updatedLive)
+						if !ok {
+							return warp.Result{}, false
+						}
+						transferResult = transferPreview
+						transferFrames = append(append([][]byte(nil), bootstrapFrames...), originFrames...)
+					} else {
+						transferPreview, ok := sharedWorld.Transfer(sharedWorldID, updatedLive)
+						if !ok {
+							return warp.Result{}, false
+						}
+						transferResult = transferPreview
+					}
+					sessionTicket.Characters = updatedCharacters
+					selectedPlayer.SetPersistedSnapshot(updatedPersisted)
+					selectedPlayer.SetLivePosition(updatedLive.MapIndex, updatedLive.X, updatedLive.Y)
+					return warp.Result{Applied: true, Updated: selectedPlayer.LiveCharacter()}, true
+				},
+			})
+			if _, ok := transferFlow.Apply(selected, warp.Target{MapIndex: mapIndex, X: x, Y: y}); !ok {
+				return RelocationPreview{}, nil, false
+			}
+			transferFrames = prependTransferMerchantCloseFrame(transferFrames, rebootstrap)
+			clearActiveCombatTarget()
+			return transferResult, transferFrames, true
+		}
+		applySelectedCharacterPosition := func(selectedPlayer *player.Runtime, x int32, y int32, persist bool) (loginticket.Character, bool) {
+			if selectedPlayer == nil {
+				return loginticket.Character{}, false
+			}
+			if !persist {
+				selected := selectedPlayer.LiveCharacter()
+				if selected.ID == 0 {
+					return loginticket.Character{}, false
+				}
+				selectedPlayer.SetLivePosition(selected.MapIndex, x, y)
+				return selectedPlayer.LiveCharacter(), true
+			}
+			updatedPersisted := selectedPlayer.PersistedSnapshot()
+			updatedLive := selectedPlayer.LiveCharacter()
+			if updatedPersisted.ID == 0 || updatedLive.ID == 0 {
+				return loginticket.Character{}, false
+			}
+			updatedPersisted.X = x
+			updatedPersisted.Y = y
+			updatedLive.X = x
+			updatedLive.Y = y
+			updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedPlayer.SessionLink().CharacterIndex, updatedPersisted)
+			if !ok || !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, updatedCharacters) {
+				return loginticket.Character{}, false
+			}
+			sessionTicket.Characters = updatedCharacters
+			selectedPlayer.SetPersistedSnapshot(updatedPersisted)
+			selectedPlayer.SetLivePosition(updatedLive.MapIndex, x, y)
+			return selectedPlayer.LiveCharacter(), true
+		}
+		commitSelectedNonPointItemMutationFrames := func(selectedPlayer *player.Runtime, previousSelected loginticket.Character, frames [][]byte, stablePeerFrames [][]byte) ([][]byte, bool) {
+			if selectedPlayer == nil {
+				return nil, false
+			}
+			persistedSelected := selectedPlayer.PersistedSnapshot()
+			updatedSelected := selectedPlayer.LiveCharacter()
+			if persistedSelected.ID == 0 || updatedSelected.ID == 0 {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			persistedSelected.Gold = updatedSelected.Gold
+			persistedSelected.Inventory = updatedSelected.Inventory
+			persistedSelected.Equipment = updatedSelected.Equipment
+			updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedPlayer.SessionLink().CharacterIndex, persistedSelected)
+			if !ok {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			if !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, updatedCharacters) {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			sessionTicket.Characters = updatedCharacters
+			selectedPlayer.SetPersistedSnapshot(persistedSelected)
+			refreshLiveCharacterRegistration()
+			if ownsLiveSharedWorldSession() {
+				sharedWorld.UpdateCharacterWithVisibilityTransition(sharedWorldID, previousSelected, updatedSelected, stablePeerFrames)
+			}
+			return frames, true
+		}
+		commitSelectedPointBearingItemMutationFrames := func(selectedPlayer *player.Runtime, previousSelected loginticket.Character, frames [][]byte, stablePeerFrames [][]byte) ([][]byte, bool) {
+			if selectedPlayer == nil {
+				return nil, false
+			}
+			persistedSelected := selectedPlayer.PersistedSnapshot()
+			updatedSelected := selectedPlayer.LiveCharacter()
+			if persistedSelected.ID == 0 || updatedSelected.ID == 0 || previousSelected.ID == 0 {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			persistedSelected.Gold = updatedSelected.Gold
+			persistedSelected.Inventory = updatedSelected.Inventory
+			persistedSelected.Equipment = updatedSelected.Equipment
+			for pointIndex := range persistedSelected.Points {
+				pointDelta := int64(updatedSelected.Points[pointIndex]) - int64(previousSelected.Points[pointIndex])
+				pointValue := int64(persistedSelected.Points[pointIndex]) + pointDelta
+				if pointValue < math.MinInt32 || pointValue > math.MaxInt32 {
+					selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+					refreshLiveCharacterRegistration()
+					return nil, false
+				}
+				persistedSelected.Points[pointIndex] = int32(pointValue)
+			}
+			updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedPlayer.SessionLink().CharacterIndex, persistedSelected)
+			if !ok {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			if !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, updatedCharacters) {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			sessionTicket.Characters = updatedCharacters
+			selectedPlayer.SetPersistedSnapshot(persistedSelected)
+			refreshLiveCharacterRegistration()
+			if ownsLiveSharedWorldSession() {
+				sharedWorld.UpdateCharacterWithVisibilityTransition(sharedWorldID, previousSelected, updatedSelected, stablePeerFrames)
+			}
+			return frames, true
+		}
+		commitSelectedRuntimeOnlyMutationFrames := func(selectedPlayer *player.Runtime, previousSelected loginticket.Character, frames [][]byte, stablePeerFrames [][]byte) ([][]byte, bool) {
+			if selectedPlayer == nil {
+				return nil, false
+			}
+			updatedSelected := selectedPlayer.LiveCharacter()
+			if updatedSelected.ID == 0 {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			refreshLiveCharacterRegistration()
+			if ownsLiveSharedWorldSession() {
+				sharedWorld.UpdateCharacterWithVisibilityTransition(sharedWorldID, previousSelected, updatedSelected, stablePeerFrames)
+			}
+			return frames, true
+		}
+		commitSelectedNonPointItemMutation := func(selectedPlayer *player.Runtime, previousSelected loginticket.Character, frames [][]byte) gameflow.ChatResult {
+			frames, ok := commitSelectedNonPointItemMutationFrames(selectedPlayer, previousSelected, frames, nil)
+			if !ok {
+				return gameflow.ChatResult{Accepted: false}
+			}
+			return gameflow.ChatResult{Accepted: true, Frames: frames}
+		}
+		flushPendingPracticeMobServerOriginRetaliation = func(pending *pendingServerFrames) {
+			if !pendingPracticeMobServerOriginRetaliation {
+				return
+			}
+			now := sessionNow()
+			if now.Before(pendingPracticeMobServerOriginRetaliationAt) {
+				return
+			}
+			targetVID := pendingPracticeMobServerOriginRetaliationTargetVID
+			snapshotVersion := pendingPracticeMobServerOriginRetaliationSnapshotVersion
+			clearPendingPracticeMobServerOriginRetaliation()
+			if !ownsLiveSharedWorldSession() {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			selectedPlayer, ok := currentSelectedPlayer()
+			if !ok {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			previousSelected := selectedPlayer.LiveCharacter()
+			if previousSelected.ID == 0 {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			resolution := runtime.resolveStaticActorCombatTarget(sharedWorldID, targetVID)
+			if !resolution.Accepted || resolution.SnapshotVersion == 0 || resolution.SnapshotVersion != snapshotVersion {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			if !sharedWorld.StaticActorCombatEngagedBySubject(resolution.Actor.EntityID, sharedWorldID) {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			retaliation, ok, clearTarget := contentPracticeMobRetaliationPointChange(runtime, selectedPlayer, resolution.Actor, false)
+			if !ok {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			frames := [][]byte{encodePlayerPointChangeFrame(previousSelected.VID, retaliation)}
+			var stablePeerFrames [][]byte
+			if clearTarget {
+				clearActiveCombatTarget()
+				sharedWorld.ClearStaticActorCombatEngagement(resolution.Actor.EntityID, sharedWorldID)
+				deadRaw := worldproto.EncodeDead(worldproto.DeadPacket{VID: previousSelected.VID})
+				frames = append(frames, deadRaw)
+				frames = append(frames, combatproto.EncodeServerClearTarget())
+				stablePeerFrames = [][]byte{deadRaw}
+			}
+			frames, ok = commitSelectedRuntimeOnlyMutationFrames(selectedPlayer, previousSelected, frames, stablePeerFrames)
+			if !ok {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			frames = appendPostFloorMerchantCloseFrame(frames, clearTarget)
+			if pending == nil {
+				issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+				return
+			}
+			pending.Enqueue(frames)
+			issuedPracticeMobServerOriginRetaliationSnapshotVersion = 0
+			if !clearTarget {
+				scheduleFirstPracticeMobServerOriginRetaliation(targetVID, snapshotVersion)
+			}
+		}
+		activeMerchantBuyContextStillValid := func(packetShopFrames bool) (bool, [][]byte) {
+			if !ownsLiveSharedWorldSession() || runtime == nil {
+				return true, nil
+			}
+			resolution := runtime.resolveStaticActorInteraction(sharedWorldID, activeMerchantBuy.TargetVID)
+			if !resolution.Accepted || resolution.Definition.Kind != interactionstore.KindShopPreview || !reflect.DeepEqual(activeMerchantBuy.Definition, resolution.Definition) {
+				clearActiveMerchantBuy()
+				if packetShopFrames {
+					return false, [][]byte{shopproto.EncodeServerEnd()}
+				}
+				return false, nil
+			}
+			return true, nil
+		}
+		executeActiveMerchantBuy := func(selectedPlayer *player.Runtime, catalogSlot uint16, packetShopFrames bool) ([][]byte, bool) {
+			if selectedPlayer == nil || selectedPlayerAtBootstrapHPFloor(selectedPlayer) || !hasActiveMerchantBuy || activeMerchantBuy.Definition.Kind != interactionstore.KindShopPreview || activeMerchantBuy.TargetVID == 0 {
+				return nil, false
+			}
+			if ok, frames := activeMerchantBuyContextStillValid(packetShopFrames); !ok {
+				if len(frames) != 0 {
+					return frames, true
+				}
+				return nil, false
+			}
+			entry, ok := merchantCatalogEntryBySlot(activeMerchantBuy.Definition, catalogSlot)
+			if !ok {
+				frames, ok := merchantBuyFailureFrames(player.MerchantBuyFailureInvalid, packetShopFrames)
+				if !ok {
+					return nil, false
+				}
+				return frames, true
+			}
+			template, ok := runtime.itemTemplates[entry.ItemVnum]
+			if !ok {
+				return nil, false
+			}
+			if failure := selectedPlayer.ValidateMerchantBuy(template, entry.Count, entry.Price); failure != "" {
+				frames, ok := merchantBuyFailureFrames(failure, packetShopFrames)
+				if !ok {
+					return nil, false
+				}
+				return frames, true
+			}
+			previousSelected := selectedPlayer.LiveCharacter()
+			buyResult, ok := selectedPlayer.BuyMerchantItem(template, entry.Count, entry.Price)
+			if !ok {
+				return nil, false
+			}
+			frames, err := merchantBuyResultFrames(buyResult, packetShopFrames)
+			if err != nil {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			if !ownsLiveSharedWorldSession() {
+				return frames, true
+			}
+			return commitSelectedNonPointItemMutationFrames(selectedPlayer, previousSelected, frames, nil)
+		}
+		executeActiveMerchantSell := func(selectedPlayer *player.Runtime, slot inventory.SlotIndex, count uint16, packetShopFrames bool) ([][]byte, bool) {
+			if selectedPlayer == nil || selectedPlayerAtBootstrapHPFloor(selectedPlayer) || !hasActiveMerchantBuy || activeMerchantBuy.Definition.Kind != interactionstore.KindShopPreview || activeMerchantBuy.TargetVID == 0 {
+				return nil, false
+			}
+			if ok, frames := activeMerchantBuyContextStillValid(packetShopFrames); !ok {
+				if len(frames) != 0 {
+					return frames, true
+				}
+				return nil, false
+			}
+			soldCount, ok := selectedPlayer.MerchantSellCount(slot, count)
+			if !ok {
+				frames, ok := merchantBuyFailureFrames(player.MerchantBuyFailureInvalid, packetShopFrames)
+				if !ok {
+					return nil, false
+				}
+				return frames, true
+			}
+			credit, ok := merchantSellCreditForSlot(runtime.itemTemplates, selectedPlayer, slot, soldCount)
+			if !ok {
+				frames, ok := merchantBuyFailureFrames(player.MerchantBuyFailureInvalid, packetShopFrames)
+				if !ok {
+					return nil, false
+				}
+				return frames, true
+			}
+			previousSelected := selectedPlayer.LiveCharacter()
+			sellResult, ok := selectedPlayer.SellMerchantItemForCredit(slot, count, credit)
+			if !ok {
+				frames, ok := merchantBuyFailureFrames(player.MerchantBuyFailureInvalid, packetShopFrames)
+				if !ok {
+					return nil, false
+				}
+				return frames, true
+			}
+			frames, err := merchantSellResultFrames(selectedPlayer.LiveCharacter(), sellResult)
+			if err != nil {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return nil, false
+			}
+			if !ownsLiveSharedWorldSession() {
+				return frames, true
+			}
+			return commitSelectedNonPointItemMutationFrames(selectedPlayer, previousSelected, frames, nil)
+		}
+		executeSelectedItemUse := func(position itemproto.Position) gameflow.ItemUseResult {
+			selectedPlayer, ok := currentSelectedPlayer()
+			if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			if position.WindowType != itemproto.WindowInventory || position.Cell >= itemproto.InventoryMaxCell {
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			slot := inventory.SlotIndex(position.Cell)
+			previousSelected := selectedPlayer.LiveCharacter()
+			template, ok := runtime.resolveRuntimeUseTemplate(selectedPlayer, slot)
+			if !ok {
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			useResult, ok := selectedPlayer.UseItem(slot, template)
+			if !ok {
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			frames, err := itemUseResultFrames(selectedPlayer.LiveCharacter(), useResult)
+			if err != nil {
+				selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+				refreshLiveCharacterRegistration()
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			if !ownsLiveSharedWorldSession() {
+				return gameflow.ItemUseResult{Accepted: true, Frames: frames}
+			}
+			frames, ok = commitSelectedPointBearingItemMutationFrames(selectedPlayer, previousSelected, frames, nil)
+			if !ok {
+				return gameflow.ItemUseResult{Accepted: false}
+			}
+			return gameflow.ItemUseResult{Accepted: true, Frames: frames}
+		}
+
+		inner := boot.NewFlow(boot.Config{
+			Handshake: handshake.Config{
+				SecureSession: securecipher.NewServerSession(securecipher.ServerConfig{
+					Random:     rand.Reader,
+					ServerTime: currentServerTimeMillis,
+				}),
+			},
+			Login: loginflow.Config{
+				Authenticate: func(packet loginproto.Login2Packet) loginflow.Result {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					ticket, err := store.Load(packet.Login, packet.LoginKey)
+					if err != nil {
+						return loginflow.Result{Accepted: false, FailureStatus: "NOID"}
+					}
+					if accounts != nil {
+						account, ok := loadOrCreateAccount(accounts, packet.Login)
+						if !ok {
+							return loginflow.Result{Accepted: false, FailureStatus: "FAILED"}
+						}
+						ticket.Empire = account.Empire
+						ticket.Characters = cloneCharacters(account.Characters)
+					}
+
+					sessionTicket = ticket
+					hasTicket = true
+					hasSelected = false
+					clearActiveMerchantBuy()
+					clearActiveCombatTarget()
+					selectedPlayer = nil
+					clearLiveCharacterRegistration()
+
+					selectedIndex = 0
+					return loginflow.Result{
+						Accepted:      true,
+						Empire:        ticketEmpire(ticket),
+						LoginSuccess4: ticketLoginSuccessPacket(ticket, advertisedAddr, advertisedPort),
+					}
+				},
+			},
+			StateChecker: boot.StateCheckerConfig{
+				Channels: []control.ChannelStatus{{Port: int16(advertisedPort), Status: control.ChannelStatusNormal}},
+			},
+			WorldEntry: worldentry.Config{
+				SelectEmpire: func(empire uint8) worldentry.EmpireResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !hasTicket || !isValidEmpire(empire) || hasAnyCharacters(sessionTicket.Characters) {
+						return worldentry.EmpireResult{Accepted: false}
+					}
+					sessionTicket.Empire = empire
+					if !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, sessionTicket.Characters) {
+						return worldentry.EmpireResult{Accepted: false}
+					}
+					return worldentry.EmpireResult{Accepted: true, Empire: empire}
+				},
+				CreateCharacter: func(packet worldproto.CharacterCreatePacket) worldentry.CreateResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !hasTicket {
+						return worldentry.CreateResult{Accepted: false, FailureType: 0}
+					}
+					created, failureType, ok := createCharacterInTicket(&sessionTicket, packet, ticketEmpire(sessionTicket))
+					if !ok {
+						return worldentry.CreateResult{Accepted: false, FailureType: failureType}
+					}
+					if !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, sessionTicket.Characters) {
+						return worldentry.CreateResult{Accepted: false, FailureType: 0}
+					}
+					return worldentry.CreateResult{
+						Accepted: true,
+						Player:   ticketPlayerCreateSuccessPacket(created, packet.Index, advertisedAddr, advertisedPort),
+					}
+				},
+				DeleteCharacter: func(packet worldproto.CharacterDeletePacket) worldentry.DeleteResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !hasTicket {
+						return worldentry.DeleteResult{Accepted: false}
+					}
+					updatedCharacters, deletedIndex, ok := deleteCharacterFromTicket(accounts, sessionTicket.Login, sessionTicket.Empire, sessionTicket.Characters, packet)
+					if !ok {
+						return worldentry.DeleteResult{Accepted: false}
+					}
+					sessionTicket.Characters = updatedCharacters
+					if hasSelected && selectedIndex == deletedIndex {
+						hasSelected = false
+						selectedPlayer = nil
+						clearLiveCharacterRegistration()
+					}
+					return worldentry.DeleteResult{Accepted: true, Index: deletedIndex}
+				},
+				SelectCharacter: func(index uint8) worldentry.Result {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !hasTicket || int(index) >= len(sessionTicket.Characters) {
+						return worldentry.Result{Accepted: false}
+					}
+
+					selected := sessionTicket.Characters[index]
+					if selected.ID == 0 {
+						return worldentry.Result{Accepted: false}
+					}
+					selectedIndex = index
+					hasSelected = true
+					selectedPlayer = player.NewRuntime(selected, player.SessionLink{Login: sessionTicket.Login, CharacterIndex: index})
+					clearActiveCombatTarget()
+					refreshLiveCharacterRegistration()
+					return worldentry.Result{
+						Accepted:      true,
+						Player:        selectedPlayer,
+						MainCharacter: ticketMainCharacterPacket(selectedPlayer.LiveCharacter()),
+						PlayerPoints:  ticketPlayerPointsPacket(selectedPlayer.PersistedSnapshot()),
+					}
+				},
+				EnterGame: func(_ *player.Runtime) worldentry.EnterGameResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return worldentry.EnterGameResult{Rejected: true}
+					}
+					selected := selectedPlayer.LiveCharacter()
+					if selected.ID == 0 {
+						return worldentry.EnterGameResult{Rejected: true}
+					}
+					bootstrapFrames, err := worldentry.BuildBootstrapFrames(selected)
+					if err != nil {
+						return worldentry.EnterGameResult{Rejected: true}
+					}
+					itemBootstrapFrames, err := buildSelectedItemBootstrapFrames(selected)
+					if err != nil {
+						return worldentry.EnterGameResult{Rejected: true}
+					}
+					bootstrapFrames = append(bootstrapFrames, itemBootstrapFrames...)
+					var trailingFrames [][]byte
+					if !joinedSharedWorld {
+						var existingPeers []loginticket.Character
+						sharedWorldID, existingPeers = sharedWorld.Join(selected, pending, func(mapIndex uint32, x int32, y int32) (RelocationPreview, bool) {
+							stateMu.Lock()
+							defer stateMu.Unlock()
+							preview, _, ok := applySelectedCharacterTransfer(mapIndex, x, y, false)
+							return preview, ok
+						})
+						joinedSharedWorld = sharedWorldID != 0
+						if !joinedSharedWorld {
+							return worldentry.EnterGameResult{Rejected: true}
+						}
+						for _, peer := range existingPeers {
+							trailingFrames = append(trailingFrames, encodePeerVisibilityBootstrapFrames(peer)...)
+						}
+					}
+					trailingFrames = append(trailingFrames, sharedWorld.VisibleStaticActorFrames(selected)...)
+					return worldentry.EnterGameResult{BootstrapFrames: bootstrapFrames, TrailingFrames: trailingFrames}
+				},
+			},
+			Game: gameflow.Config{
+				HandleMove: func(packet movep.MovePacket) gameflow.Result {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.Result{Accepted: false}
+					}
+					selected := selectedPlayer.LiveCharacter()
+					if selected.ID == 0 {
+						return gameflow.Result{Accepted: false}
+					}
+					previous := selected
+					liveSharedWorld := ownsLiveSharedWorldSession()
+					if liveSharedWorld {
+						if trigger, ok := findBootstrapTransferTrigger(transferTriggers, selected, packet.X, packet.Y); ok {
+							if _, transferFrames, ok := applySelectedCharacterTransfer(trigger.TargetMapIndex, trigger.TargetX, trigger.TargetY, true); !ok {
+								return gameflow.Result{Accepted: false}
+							} else {
+								return gameflow.Result{Accepted: true, Frames: transferFrames}
+							}
+						}
+					}
+
+					selected, ok = applySelectedCharacterPosition(selectedPlayer, packet.X, packet.Y, liveSharedWorld)
+					if !ok {
+						return gameflow.Result{Accepted: false}
+					}
+					ack := ticketMoveAckPacket(selected, packet)
+					if liveSharedWorld {
+						sharedWorld.UpdateCharacterWithVisibilityTransition(sharedWorldID, previous, selected, [][]byte{movep.EncodeMoveAck(ack)})
+						clearInvalidActiveCombatTargetAfterMovement()
+						clearInvalidActiveMerchantBuyAfterMovement()
+					}
+					return gameflow.Result{Accepted: true, Replication: ack}
+				},
+				HandleSyncPosition: func(packet movep.SyncPositionPacket) gameflow.SyncPositionResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.SyncPositionResult{Accepted: false}
+					}
+					selected := selectedPlayer.LiveCharacter()
+					if selected.ID == 0 {
+						return gameflow.SyncPositionResult{Accepted: false}
+					}
+					previous := selected
+					liveSharedWorld := ownsLiveSharedWorldSession()
+					for _, element := range packet.Elements {
+						if element.VID != selected.VID {
+							continue
+						}
+						if liveSharedWorld {
+							if trigger, ok := findBootstrapTransferTrigger(transferTriggers, selected, element.X, element.Y); ok {
+								if _, transferFrames, ok := applySelectedCharacterTransfer(trigger.TargetMapIndex, trigger.TargetX, trigger.TargetY, true); !ok {
+									return gameflow.SyncPositionResult{Accepted: false}
+								} else {
+									return gameflow.SyncPositionResult{Accepted: true, Frames: transferFrames}
+								}
+							}
+						}
+						selected, ok = applySelectedCharacterPosition(selectedPlayer, element.X, element.Y, liveSharedWorld)
+						if !ok {
+							return gameflow.SyncPositionResult{Accepted: false}
+						}
+						ack := ticketSyncPositionAckPacket(selected)
+						if liveSharedWorld {
+							sharedWorld.UpdateCharacterWithVisibilityTransition(sharedWorldID, previous, selected, [][]byte{movep.EncodeSyncPositionAck(ack)})
+							clearInvalidActiveCombatTargetAfterMovement()
+							clearInvalidActiveMerchantBuyAfterMovement()
+						}
+						return gameflow.SyncPositionResult{Accepted: true, Synchronization: ack}
+					}
+					return gameflow.SyncPositionResult{Accepted: false}
+				},
+				HandleChat: func(packet chatproto.ClientChatPacket) gameflow.ChatResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if fromSlot, toSlot, ok := slashInventoryMoveCommand(packet.Message); ok {
+						selectedPlayer, ok := currentSelectedPlayer()
+						if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						previousSelected := selectedPlayer.LiveCharacter()
+						moveResult, ok := selectedPlayer.MoveInventoryItem(fromSlot, toSlot)
+						if !ok {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						if !moveResult.Changed {
+							return gameflow.ChatResult{Accepted: true}
+						}
+						frames, err := inventoryMoveResultFrames(moveResult)
+						if err != nil {
+							selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+							refreshLiveCharacterRegistration()
+							return gameflow.ChatResult{Accepted: false}
+						}
+						return commitSelectedNonPointItemMutation(selectedPlayer, previousSelected, frames)
+					}
+
+					if fromSlot, equipSlot, ok := slashEquipItemCommand(packet.Message); ok {
+						selectedPlayer, ok := currentSelectedPlayer()
+						if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						previousSelected := selectedPlayer.LiveCharacter()
+						template, hasEquipTemplate := runtime.resolveRuntimeEquipTemplate(selectedPlayer, fromSlot, equipSlot)
+						equippedItem, ok := selectedPlayer.EquipItem(fromSlot, equipSlot)
+						if !ok {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						var pointChange *player.PointChangeResult
+						if hasEquipTemplate {
+							result, ok := selectedPlayer.ApplyEquipTemplateEffect(template)
+							if !ok {
+								selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+								refreshLiveCharacterRegistration()
+								return gameflow.ChatResult{Accepted: false}
+							}
+							pointChange = &result
+						}
+						frames, err := equipResultFrames(selectedPlayer.LiveCharacter(), fromSlot, equippedItem, pointChange)
+						if err != nil {
+							selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+							refreshLiveCharacterRegistration()
+							return gameflow.ChatResult{Accepted: false}
+						}
+						if !ownsLiveSharedWorldSession() {
+							return gameflow.ChatResult{Accepted: true, Frames: frames}
+						}
+						stablePeerFrames := projectedAppearanceStablePeerFrames(selectedPlayer.LiveCharacter(), equippedItem.EquipSlot)
+						frames, ok = commitSelectedPointBearingItemMutationFrames(selectedPlayer, previousSelected, frames, stablePeerFrames)
+						if !ok {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						return gameflow.ChatResult{Accepted: true, Frames: frames}
+					}
+
+					if equipSlot, toSlot, ok := slashUnequipItemCommand(packet.Message); ok {
+						selectedPlayer, ok := currentSelectedPlayer()
+						if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						previousSelected := selectedPlayer.LiveCharacter()
+						template, hasEquipTemplate := runtime.resolveRuntimeUnequipTemplate(selectedPlayer, equipSlot)
+						inventoryItem, ok := selectedPlayer.UnequipItem(equipSlot, toSlot)
+						if !ok {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						var pointChange *player.PointChangeResult
+						if hasEquipTemplate {
+							result, ok := selectedPlayer.RemoveEquipTemplateEffect(template)
+							if !ok {
+								selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+								refreshLiveCharacterRegistration()
+								return gameflow.ChatResult{Accepted: false}
+							}
+							pointChange = &result
+						}
+						frames, err := unequipResultFrames(selectedPlayer.LiveCharacter(), equipSlot, inventoryItem, pointChange)
+						if err != nil {
+							selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+							refreshLiveCharacterRegistration()
+							return gameflow.ChatResult{Accepted: false}
+						}
+						if !ownsLiveSharedWorldSession() {
+							return gameflow.ChatResult{Accepted: true, Frames: frames}
+						}
+						stablePeerFrames := projectedAppearanceStablePeerFrames(selectedPlayer.LiveCharacter(), equipSlot)
+						frames, ok = commitSelectedPointBearingItemMutationFrames(selectedPlayer, previousSelected, frames, stablePeerFrames)
+						if !ok {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						return gameflow.ChatResult{Accepted: true, Frames: frames}
+					}
+
+					if packet.Type == chatproto.ChatTypeTalking {
+						if catalogSlot, ok := slashShopBuyCommand(packet.Message); ok {
+							selectedPlayer, ok := currentSelectedPlayer()
+							if !ok {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							frames, ok := executeActiveMerchantBuy(selectedPlayer, catalogSlot, false)
+							if !ok {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							return gameflow.ChatResult{Accepted: true, Frames: frames}
+						}
+						if slot, ok := slashUseItemCommand(packet.Message); ok {
+							result := executeSelectedItemUse(itemproto.Position{WindowType: itemproto.WindowInventory, Cell: uint16(slot)})
+							if !result.Accepted {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							return gameflow.ChatResult{Accepted: true, Frames: result.Frames}
+						}
+					}
+
+					if command, ok := slashGameCommand(packet.Message); ok {
+						leaveSharedWorld := func() {
+							if !joinedSharedWorld || sharedWorldID == 0 {
+								return
+							}
+							sharedWorld.Leave(sharedWorldID)
+							joinedSharedWorld = false
+							sharedWorldID = 0
+						}
+						switch command {
+						case "quit":
+							leaveSharedWorld()
+							hasSelected = false
+							selectedPlayer = nil
+							quitFrames := prependMerchantCloseFrame(nil)
+							clearActiveCombatTarget()
+							clearLiveCharacterRegistration()
+							delivery := chatproto.ChatDeliveryPacket{Type: chatproto.ChatTypeCommand, Message: "quit"}
+							return gameflow.ChatResult{Accepted: true, Frames: quitFrames, Delivery: &delivery}
+						case "logout":
+							leaveSharedWorld()
+							hasSelected = false
+							selectedPlayer = nil
+							logoutFrames := prependMerchantCloseFrame(nil)
+							clearActiveCombatTarget()
+							clearLiveCharacterRegistration()
+							return gameflow.ChatResult{Accepted: true, Frames: logoutFrames, NextPhase: session.PhaseClose}
+						case "phase_select":
+							leaveSharedWorld()
+							hasSelected = false
+							selectedPlayer = nil
+							phaseSelectFrames := prependMerchantCloseFrame(nil)
+							clearActiveCombatTarget()
+							clearLiveCharacterRegistration()
+							return gameflow.ChatResult{Accepted: true, Frames: phaseSelectFrames, NextPhase: session.PhaseSelect}
+						case "restart_here":
+							selectedPlayer, ok := currentSelectedPlayer()
+							if !ok || !ownsLiveSharedWorldSession() || !selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							previousSelected := selectedPlayer.LiveCharacter()
+							if previousSelected.ID == 0 {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							restartedSelected := selectedPlayer.PersistedSnapshot()
+							if restartedSelected.ID == 0 {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							restartedSelected.MapIndex = previousSelected.MapIndex
+							restartedSelected.X = previousSelected.X
+							restartedSelected.Y = previousSelected.Y
+							restartedSelected.Z = previousSelected.Z
+							updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedPlayer.SessionLink().CharacterIndex, restartedSelected)
+							if !ok {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							bootstrapFrames, err := worldentry.BuildBootstrapFrames(restartedSelected)
+							if err != nil {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							peerRefreshFrames := encodePeerVisibilityFrames(restartedSelected)
+							if len(peerRefreshFrames) == 0 {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							sessionTicket.Characters = updatedCharacters
+							selectedPlayer.ApplyPersistedSnapshot(restartedSelected)
+							refreshLiveCharacterRegistration()
+							restartedLive := selectedPlayer.LiveCharacter()
+							sharedWorld.UpdateCharacter(sharedWorldID, restartedLive)
+							sharedWorld.EnqueueToVisibleSessions(sharedWorldID, restartedLive, [][]byte{encodeCharacterDeleteFrame(previousSelected)})
+							sharedWorld.EnqueueToVisibleSessions(sharedWorldID, restartedLive, peerRefreshFrames)
+							clearActiveCombatTarget()
+							return gameflow.ChatResult{Accepted: true, Frames: bootstrapFrames}
+						case "restart_town":
+							selectedPlayer, ok := currentSelectedPlayer()
+							if !ok || !ownsLiveSharedWorldSession() || !selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							restartedSelected := selectedPlayer.PersistedSnapshot()
+							if restartedSelected.ID == 0 {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							restartEmpire := restartedSelected.Empire
+							if restartEmpire == 0 {
+								restartEmpire = ticketEmpire(sessionTicket)
+							}
+							restartedSelected.MapIndex, restartedSelected.X, restartedSelected.Y = legacyCreatePositionForEmpire(restartEmpire)
+							restartedSelected.Z = 0
+							updatedCharacters, ok := selectedCharacterSnapshotUpdate(sessionTicket.Characters, selectedPlayer.SessionLink().CharacterIndex, restartedSelected)
+							if !ok || !saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, updatedCharacters) {
+								return gameflow.ChatResult{Accepted: false}
+							}
+							rollbackPersistedTownRestart := func() {
+								_ = saveAccountSnapshot(accounts, sessionTicket.Login, sessionTicket.Empire, sessionTicket.Characters)
+							}
+							bootstrapFrames, err := worldentry.BuildBootstrapFrames(restartedSelected)
+							if err != nil {
+								rollbackPersistedTownRestart()
+								return gameflow.ChatResult{Accepted: false}
+							}
+							_, transferFrames, ok := sharedWorld.TransferWithOriginFrames(sharedWorldID, restartedSelected)
+							if !ok {
+								rollbackPersistedTownRestart()
+								return gameflow.ChatResult{Accepted: false}
+							}
+							sessionTicket.Characters = updatedCharacters
+							selectedPlayer.ApplyPersistedSnapshot(restartedSelected)
+							refreshLiveCharacterRegistration()
+							clearActiveCombatTarget()
+							frames := append(append([][]byte(nil), bootstrapFrames...), transferFrames...)
+							return gameflow.ChatResult{Accepted: true, Frames: frames}
+						}
+					}
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return gameflow.ChatResult{Accepted: false}
+					}
+					selected := selectedPlayer.LiveCharacter()
+					if selected.ID == 0 || packet.Message == "" {
+						return gameflow.ChatResult{Accepted: false}
+					}
+					if selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						switch packet.Type {
+						case chatproto.ChatTypeTalking, chatproto.ChatTypeParty, chatproto.ChatTypeGuild, chatproto.ChatTypeShout, chatproto.ChatTypeInfo:
+							return gameflow.ChatResult{Accepted: false}
+						}
+					}
+					liveSharedWorld := ownsLiveSharedWorldSession()
+					switch packet.Type {
+					case chatproto.ChatTypeTalking:
+						chatDelivery := ticketActorChatDeliveryPacket(selected, packet)
+						if liveSharedWorld {
+							sharedWorld.EnqueueToOtherSessionsInEmpireOnMap(sharedWorldID, selected, [][]byte{chatproto.EncodeChatDelivery(chatDelivery)})
+						}
+						return gameflow.ChatResult{Accepted: true, Delivery: &chatDelivery}
+					case chatproto.ChatTypeParty:
+						chatDelivery := ticketActorChatDeliveryPacket(selected, packet)
+						if liveSharedWorld {
+							sharedWorld.EnqueueToOtherSessions(sharedWorldID, [][]byte{chatproto.EncodeChatDelivery(chatDelivery)})
+						}
+						return gameflow.ChatResult{Accepted: true, Delivery: &chatDelivery}
+					case chatproto.ChatTypeGuild:
+						if selected.GuildID == 0 {
+							return gameflow.ChatResult{Accepted: false}
+						}
+						chatDelivery := ticketActorChatDeliveryPacket(selected, packet)
+						if liveSharedWorld {
+							sharedWorld.EnqueueToOtherSessionsInGuild(sharedWorldID, selected, [][]byte{chatproto.EncodeChatDelivery(chatDelivery)})
+						}
+						return gameflow.ChatResult{Accepted: true, Delivery: &chatDelivery}
+					case chatproto.ChatTypeShout:
+						chatDelivery := ticketActorChatDeliveryPacket(selected, packet)
+						if liveSharedWorld {
+							sharedWorld.EnqueueToOtherSessionsInEmpire(sharedWorldID, selected, [][]byte{chatproto.EncodeChatDelivery(chatDelivery)})
+						}
+						return gameflow.ChatResult{Accepted: true, Delivery: &chatDelivery}
+					case chatproto.ChatTypeInfo:
+						delivery := ticketSystemChatDeliveryPacket(packet)
+						return gameflow.ChatResult{Accepted: true, Delivery: &delivery}
+					default:
+						return gameflow.ChatResult{Accepted: false}
+					}
+				},
+				HandleItemUse: func(packet itemproto.ClientUsePacket) gameflow.ItemUseResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					return executeSelectedItemUse(packet.Position)
+				},
+				HandleItemMove: func(packet itemproto.ClientMovePacket) gameflow.ItemMoveResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if packet.Source.WindowType != itemproto.WindowInventory || packet.Destination.WindowType != itemproto.WindowInventory || inventory.SlotIndex(packet.Source.Cell) >= inventory.CarriedInventorySlotCount || inventory.SlotIndex(packet.Destination.Cell) >= inventory.CarriedInventorySlotCount {
+						return gameflow.ItemMoveResult{Accepted: false}
+					}
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.ItemMoveResult{Accepted: false}
+					}
+					previousSelected := selectedPlayer.LiveCharacter()
+					moveCount := uint16(packet.Count)
+					maxCount := ^uint16(0)
+					if packet.Count > 0 {
+						for _, sourceItem := range selectedPlayer.LiveInventory() {
+							if sourceItem.Slot != inventory.SlotIndex(packet.Source.Cell) {
+								continue
+							}
+							if template, ok := runtime.itemTemplates[sourceItem.Vnum]; ok && itemcatalog.ValidTemplate(template) && template.MaxCount > 0 {
+								maxCount = template.MaxCount
+							}
+							break
+						}
+					}
+					moveResult, ok := selectedPlayer.MoveInventoryItemCountBounded(inventory.SlotIndex(packet.Source.Cell), inventory.SlotIndex(packet.Destination.Cell), moveCount, maxCount)
+					if !ok {
+						return gameflow.ItemMoveResult{Accepted: false}
+					}
+					if !moveResult.Changed {
+						return gameflow.ItemMoveResult{Accepted: true}
+					}
+					frames, err := inventoryMoveResultFrames(moveResult)
+					if err != nil {
+						selectedPlayer.ApplyPersistedSnapshot(previousSelected)
+						refreshLiveCharacterRegistration()
+						return gameflow.ItemMoveResult{Accepted: false}
+					}
+					chatResult := commitSelectedNonPointItemMutation(selectedPlayer, previousSelected, frames)
+					return gameflow.ItemMoveResult{Accepted: chatResult.Accepted, Frames: chatResult.Frames}
+				},
+				HandleWhisper: func(packet chatproto.ClientWhisperPacket) gameflow.WhisperResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return gameflow.WhisperResult{Accepted: false}
+					}
+					selected := selectedPlayer.LiveCharacter()
+					if selected.ID == 0 || packet.Target == "" || packet.Message == "" {
+						return gameflow.WhisperResult{Accepted: false}
+					}
+					if selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.WhisperResult{Accepted: false}
+					}
+					if packet.Target == selected.Name {
+						return gameflow.WhisperResult{Accepted: true}
+					}
+					if !ownsLiveSharedWorldSession() {
+						return gameflow.WhisperResult{Accepted: true}
+					}
+					delivery := ticketWhisperDeliveryPacket(selected, packet)
+					delivered, missing := sharedWorld.EnqueueToCharacterName(packet.Target, [][]byte{chatproto.EncodeServerWhisper(delivery)})
+					if delivered {
+						return gameflow.WhisperResult{Accepted: true}
+					}
+					if !missing {
+						return gameflow.WhisperResult{Accepted: false}
+					}
+					notFound := ticketWhisperNotExistPacket(packet.Target)
+					return gameflow.WhisperResult{Accepted: true, Delivery: &notFound}
+				},
+				HandleInteraction: func(packet interactproto.RequestPacket) gameflow.InteractionResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !ownsLiveSharedWorldSession() {
+						return gameflow.InteractionResult{Accepted: false}
+					}
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.InteractionResult{Accepted: false}
+					}
+					if interactionOnCooldown(packet.TargetVID) {
+						return gameflow.InteractionResult{Accepted: true}
+					}
+					resolution := runtime.resolveStaticActorInteraction(sharedWorldID, packet.TargetVID)
+					if !resolution.Accepted {
+						clearActiveMerchantBuy()
+						if resolution.Delivery == nil {
+							return gameflow.InteractionResult{Accepted: false}
+						}
+						markInteractionCooldown(packet.TargetVID)
+						return gameflow.InteractionResult{Accepted: true, Frames: [][]byte{chatproto.EncodeChatDelivery(*resolution.Delivery)}}
+					}
+					if resolution.Definition.Kind == interactionstore.KindWarp {
+						_, transferFrames, ok := applySelectedCharacterTransfer(resolution.Definition.MapIndex, resolution.Definition.X, resolution.Definition.Y, true)
+						if !ok {
+							failureDelivery := staticActorInteractionFailureDelivery(staticActorInteractionFailureWarpNotApplied)
+							if failureDelivery == nil {
+								return gameflow.InteractionResult{Accepted: false}
+							}
+							markInteractionCooldown(packet.TargetVID)
+							return gameflow.InteractionResult{Accepted: true, Frames: [][]byte{chatproto.EncodeChatDelivery(*failureDelivery)}}
+						}
+						frames := make([][]byte, 0, len(transferFrames)+1)
+						if resolution.Delivery != nil {
+							frames = append(frames, chatproto.EncodeChatDelivery(*resolution.Delivery))
+						}
+						frames = append(frames, transferFrames...)
+						markInteractionCooldown(packet.TargetVID)
+						return gameflow.InteractionResult{Accepted: true, Frames: frames}
+					}
+					if resolution.Delivery == nil {
+						return gameflow.InteractionResult{Accepted: false}
+					}
+					if resolution.Definition.Kind == interactionstore.KindShopPreview {
+						start, ok := merchantShopStartPacket(uint32(resolution.Actor.EntityID), resolution.Definition)
+						if !ok {
+							clearActiveMerchantBuy()
+							return gameflow.InteractionResult{Accepted: false}
+						}
+						activeMerchantBuy = merchantBuyContext{TargetVID: packet.TargetVID, Definition: resolution.Definition}
+						hasActiveMerchantBuy = true
+						markInteractionCooldown(packet.TargetVID)
+						return gameflow.InteractionResult{Accepted: true, Frames: [][]byte{shopproto.EncodeServerStart(start)}}
+					}
+					clearActiveMerchantBuy()
+					markInteractionCooldown(packet.TargetVID)
+					return gameflow.InteractionResult{Accepted: true, Frames: [][]byte{chatproto.EncodeChatDelivery(*resolution.Delivery)}}
+				},
+				HandleTarget: func(packet combatproto.ClientTargetPacket) gameflow.TargetResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !ownsLiveSharedWorldSession() {
+						return gameflow.TargetResult{Accepted: false}
+					}
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.TargetResult{Accepted: false}
+					}
+					resolution := runtime.resolveStaticActorCombatTarget(sharedWorldID, packet.TargetVID)
+					if !resolution.Accepted || resolution.Packet == nil {
+						return gameflow.TargetResult{Accepted: false}
+					}
+					if activeCombatTargetVID != resolution.Packet.TargetVID || activeCombatTargetSnapshotVersion != resolution.SnapshotVersion {
+						resetPracticeMobServerOriginRetaliationState()
+						nextAllowedNormalAttackAt = time.Time{}
+						if activeCombatTargetVID != 0 && sharedWorld != nil && sharedWorldID != 0 {
+							sharedWorld.ClearStaticActorCombatEngagementsBySubject(sharedWorldID)
+						}
+					}
+					activeCombatTargetVID = resolution.Packet.TargetVID
+					activeCombatTargetSnapshotVersion = resolution.SnapshotVersion
+					if sharedWorld != nil && sharedWorldID != 0 {
+						sharedWorld.SetSessionCombatTarget(sharedWorldID, resolution.Packet.TargetVID)
+					}
+					return gameflow.TargetResult{Accepted: true, Frames: [][]byte{combatproto.EncodeServerTarget(*resolution.Packet)}}
+				},
+				HandleAttack: func(packet combatproto.ClientAttackPacket) gameflow.AttackResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !ownsLiveSharedWorldSession() {
+						return gameflow.AttackResult{Accepted: false}
+					}
+					if packet.AttackType != combatproto.ClientAttackTypeNormal {
+						return gameflow.AttackResult{Accepted: false}
+					}
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok || selectedPlayerAtBootstrapHPFloor(selectedPlayer) {
+						return gameflow.AttackResult{Accepted: false}
+					}
+					if !nextAllowedNormalAttackAt.IsZero() && sessionNow().Before(nextAllowedNormalAttackAt) {
+						return gameflow.AttackResult{Accepted: false}
+					}
+					previousSelected := selectedPlayer.LiveCharacter()
+					resolution := runtime.resolveSelectedStaticActorNormalAttack(sharedWorldID, activeCombatTargetVID, activeCombatTargetSnapshotVersion, packet.TargetVID)
+					if !resolution.Accepted {
+						return gameflow.AttackResult{Accepted: false}
+					}
+					if resolution.ClearActiveTarget {
+						clearActiveCombatTarget()
+					} else {
+						nextAllowedNormalAttackAt = sessionNow().Add(bootstrapNormalAttackCadenceWindow)
+					}
+					frames := append([][]byte(nil), resolution.Frames...)
+					if len(frames) == 0 {
+						if resolution.Packet == nil {
+							return gameflow.AttackResult{Accepted: false}
+						}
+						frames = append(frames, combatproto.EncodeServerTarget(*resolution.Packet))
+					}
+					attackFrames := append([][]byte(nil), frames...)
+					retaliation, ok, clearTarget := contentPracticeMobRetaliationPointChange(runtime, selectedPlayer, resolution.Actor, resolution.ClearActiveTarget)
+					if !ok {
+						return gameflow.AttackResult{Accepted: true, Frames: frames}
+					}
+					frames = append(frames, encodePlayerPointChangeFrame(previousSelected.VID, retaliation))
+					var stablePeerFrames [][]byte
+					if clearTarget {
+						clearActiveCombatTarget()
+						sharedWorld.ClearStaticActorCombatEngagement(resolution.Actor.EntityID, sharedWorldID)
+						deadRaw := worldproto.EncodeDead(worldproto.DeadPacket{VID: previousSelected.VID})
+						frames = append(frames, deadRaw)
+						frames = append(frames, combatproto.EncodeServerClearTarget())
+						stablePeerFrames = [][]byte{deadRaw}
+					}
+					persistedFrames, ok := commitSelectedRuntimeOnlyMutationFrames(selectedPlayer, previousSelected, frames, stablePeerFrames)
+					if !ok {
+						return gameflow.AttackResult{Accepted: true, Frames: attackFrames}
+					}
+					persistedFrames = appendPostFloorMerchantCloseFrame(persistedFrames, clearTarget)
+					if !resolution.ClearActiveTarget && !clearTarget {
+						scheduleFirstPracticeMobServerOriginRetaliation(resolution.ActiveTargetVID, resolution.ActiveTargetSnapshotVersion)
+					}
+					return gameflow.AttackResult{Accepted: true, Frames: persistedFrames}
+				},
+				HandleShopBuy: func(packet shopproto.ClientBuyPacket) gameflow.ShopResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					frames, ok := executeActiveMerchantBuy(selectedPlayer, uint16(packet.CatalogSlot), true)
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					return gameflow.ShopResult{Accepted: true, Frames: frames}
+				},
+				HandleShopSell: func(packet shopproto.ClientSellPacket) gameflow.ShopResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					frames, ok := executeActiveMerchantSell(selectedPlayer, inventory.SlotIndex(packet.Slot), 0, true)
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					return gameflow.ShopResult{Accepted: true, Frames: frames}
+				},
+				HandleShopSell2: func(packet shopproto.ClientSell2Packet) gameflow.ShopResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					selectedPlayer, ok := currentSelectedPlayer()
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					frames, ok := executeActiveMerchantSell(selectedPlayer, inventory.SlotIndex(packet.Slot), uint16(packet.Count), true)
+					if !ok {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					return gameflow.ShopResult{Accepted: true, Frames: frames}
+				},
+				HandleShopClose: func() gameflow.ShopResult {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+
+					if !hasActiveMerchantBuy || activeMerchantBuy.TargetVID == 0 {
+						return gameflow.ShopResult{Accepted: false}
+					}
+					clearActiveMerchantBuy()
+					return gameflow.ShopResult{Accepted: true, Frames: [][]byte{shopproto.EncodeServerEnd()}}
+				},
+			},
+		})
+		return newQueuedSessionFlow(inner, pending, func() {
+			runtime.flushReadyStaticActorRespawns()
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			flushPendingPracticeMobServerOriginRetaliation(pending)
+		}, func() {
+			stateMu.Lock()
+			leaveID := sharedWorldID
+			shouldLeave := joinedSharedWorld
+			joinedSharedWorld = false
+			clearActiveMerchantBuy()
+			clearActiveCombatTarget()
+			clearLiveCharacterRegistration()
+			stateMu.Unlock()
+			if shouldLeave {
+				sharedWorld.Leave(leaveID)
+			}
+		})
+	}
+	return runtime, nil
+}
+
+func parsePort(addr string) (uint16, error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, ErrInvalidLegacyAddr
+	}
+
+	parsed, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return 0, ErrInvalidLegacyAddr
+	}
+
+	return uint16(parsed), nil
+}
+
+func parseIPv4(addr string) (uint32, error) {
+	ip := net.ParseIP(addr).To4()
+	if ip == nil {
+		return 0, ErrInvalidPublicAddr
+	}
+
+	return binary.LittleEndian.Uint32(ip), nil
+}
+
+func defaultKeyChallenge() control.KeyChallengePacket {
+	return control.KeyChallengePacket{
+		ServerPublicKey: sequentialBytes32(0x00),
+		Challenge:       sequentialBytes32(0x20),
+		ServerTime:      0x01020304,
+	}
+}
+
+func defaultKeyComplete() control.KeyCompletePacket {
+	return control.KeyCompletePacket{
+		EncryptedToken: sequentialBytes48(0x80),
+		Nonce:          sequentialBytes24(0xb0),
+	}
+}
+
+func issueLoginTicket(store loginticket.Store, login string, empire uint8, characters []loginticket.Character, generateLoginKey loginKeyGenerator) (uint32, bool) {
+	for range 8 {
+		loginKey, err := generateLoginKey()
+		if err != nil || loginKey == 0 {
+			continue
+		}
+
+		err = store.Issue(loginticket.Ticket{
+			Login:      login,
+			LoginKey:   loginKey,
+			Empire:     empire,
+			Characters: cloneCharacters(characters),
+		})
+		if err == nil {
+			return loginKey, true
+		}
+		if errors.Is(err, loginticket.ErrTicketExists) {
+			continue
+		}
+		return 0, false
+	}
+
+	return 0, false
+}
+
+func loadOrCreateAccount(store accountstore.Store, login string) (accountstore.Account, bool) {
+	if store == nil {
+		characters := cloneCharacters(stubCharacters())
+		return accountstore.Account{Login: login, Empire: ticketEmpire(loginticket.Ticket{Characters: characters}), Characters: characters}, true
+	}
+	account, err := store.Load(login)
+	if err == nil {
+		if normalized, changed := normalizeBootstrapStubAccount(account); changed {
+			if err := store.Save(normalized); err != nil {
+				return accountstore.Account{}, false
+			}
+			account = normalized
+		}
+		account.Characters = cloneCharacters(account.Characters)
+		return account, true
+	}
+	if !errors.Is(err, accountstore.ErrAccountNotFound) {
+		return accountstore.Account{}, false
+	}
+	characters := cloneCharacters(stubCharacters())
+	account = accountstore.Account{Login: login, Empire: ticketEmpire(loginticket.Ticket{Characters: characters}), Characters: characters}
+	if err := store.Save(account); err != nil {
+		return accountstore.Account{}, false
+	}
+	account.Characters = cloneCharacters(account.Characters)
+	return account, true
+}
+
+func normalizeBootstrapStubAccount(account accountstore.Account) (accountstore.Account, bool) {
+	if !strings.EqualFold(account.Login, StubLogin) {
+		return account, false
+	}
+	characters := cloneCharacters(account.Characters)
+	changed := false
+	for i, character := range characters {
+		if character.ID == 0 || character.Name != "MkmkWar" {
+			continue
+		}
+		if character.MapIndex != bootstrapMapIndex || character.X != legacyFakeStubMkmkWarX || character.Y != legacyFakeStubMkmkWarY {
+			continue
+		}
+		character.X = bootstrapShinsooYonganStartX
+		character.Y = bootstrapShinsooYonganStartY
+		characters[i] = character
+		changed = true
+	}
+	if !changed {
+		return account, false
+	}
+	account.Characters = characters
+	return account, true
+}
+
+func saveAccountSnapshot(store accountstore.Store, login string, empire uint8, characters []loginticket.Character) bool {
+	if store == nil {
+		return true
+	}
+	return store.Save(accountstore.Account{Login: login, Empire: empire, Characters: cloneCharacters(characters)}) == nil
+}
+
+func deleteCharacterFromTicket(store accountstore.Store, login string, empire uint8, characters []loginticket.Character, packet worldproto.CharacterDeletePacket) ([]loginticket.Character, uint8, bool) {
+	index := int(packet.Index)
+	if index < 0 || index >= len(characters) {
+		return nil, 0, false
+	}
+	if strings.TrimSpace(packet.PrivateCode) == "" {
+		return nil, 0, false
+	}
+	if characters[index].ID == 0 {
+		return nil, 0, false
+	}
+	updatedCharacters := cloneCharacters(characters)
+	updatedCharacters[index] = loginticket.Character{}
+	if !saveAccountSnapshot(store, login, empire, updatedCharacters) {
+		return nil, 0, false
+	}
+	return updatedCharacters, packet.Index, true
+}
+
+func cloneBootstrapTransferTriggers(triggers []bootstrapTransferTrigger) []bootstrapTransferTrigger {
+	if len(triggers) == 0 {
+		return nil
+	}
+	cloned := make([]bootstrapTransferTrigger, len(triggers))
+	copy(cloned, triggers)
+	return cloned
+}
+
+func findBootstrapTransferTrigger(triggers []bootstrapTransferTrigger, selected loginticket.Character, x int32, y int32) (bootstrapTransferTrigger, bool) {
+	for _, trigger := range triggers {
+		if trigger.SourceMapIndex != selected.MapIndex || trigger.SourceMapIndex == 0 {
+			continue
+		}
+		if trigger.SourceX != x || trigger.SourceY != y || trigger.TargetMapIndex == 0 {
+			continue
+		}
+		return trigger, true
+	}
+	return bootstrapTransferTrigger{}, false
+}
+
+func updateSelectedCharacterPosition(store accountstore.Store, login string, empire uint8, characters []loginticket.Character, selectedIndex uint8, x int32, y int32) ([]loginticket.Character, loginticket.Character, bool) {
+	index := int(selectedIndex)
+	if index < 0 || index >= len(characters) {
+		return nil, loginticket.Character{}, false
+	}
+	selected := characters[index]
+	if selected.ID == 0 {
+		return nil, loginticket.Character{}, false
+	}
+	selected.X = x
+	selected.Y = y
+	updatedCharacters, ok := selectedCharacterSnapshotUpdate(characters, selectedIndex, selected)
+	if !ok {
+		return nil, loginticket.Character{}, false
+	}
+	if !saveAccountSnapshot(store, login, empire, updatedCharacters) {
+		return nil, loginticket.Character{}, false
+	}
+	return updatedCharacters, selected, true
+}
+
+func updateSelectedCharacterLocation(store accountstore.Store, login string, empire uint8, characters []loginticket.Character, selectedIndex uint8, mapIndex uint32, x int32, y int32) ([]loginticket.Character, loginticket.Character, bool) {
+	updatedCharacters, selected, ok := selectedCharacterLocationUpdate(characters, selectedIndex, mapIndex, x, y)
+	if !ok {
+		return nil, loginticket.Character{}, false
+	}
+	if !saveAccountSnapshot(store, login, empire, updatedCharacters) {
+		return nil, loginticket.Character{}, false
+	}
+	return updatedCharacters, selected, true
+}
+
+func selectedCharacterLocationUpdate(characters []loginticket.Character, selectedIndex uint8, mapIndex uint32, x int32, y int32) ([]loginticket.Character, loginticket.Character, bool) {
+	index := int(selectedIndex)
+	if index < 0 || index >= len(characters) || mapIndex == 0 {
+		return nil, loginticket.Character{}, false
+	}
+	selected := characters[index]
+	if selected.ID == 0 {
+		return nil, loginticket.Character{}, false
+	}
+	selected.MapIndex = mapIndex
+	selected.X = x
+	selected.Y = y
+	updatedCharacters, ok := selectedCharacterSnapshotUpdate(characters, selectedIndex, selected)
+	if !ok {
+		return nil, loginticket.Character{}, false
+	}
+	return updatedCharacters, selected, true
+}
+
+func selectedCharacterSnapshotUpdate(characters []loginticket.Character, selectedIndex uint8, updated loginticket.Character) ([]loginticket.Character, bool) {
+	index := int(selectedIndex)
+	if index < 0 || index >= len(characters) || updated.ID == 0 || characters[index].ID == 0 || updated.ID != characters[index].ID {
+		return nil, false
+	}
+	clonedUpdated := loginticket.CloneCharacters([]loginticket.Character{updated})
+	if len(clonedUpdated) != 1 {
+		return nil, false
+	}
+	clonedUpdated[0].NormalizeItemState()
+	updatedCharacters := cloneCharacters(characters)
+	updatedCharacters[index] = clonedUpdated[0]
+	return updatedCharacters, true
+}
+
+func cloneCharacters(characters []loginticket.Character) []loginticket.Character {
+	return loginticket.CloneCharacters(characters)
+}
+
+func randomLoginKey() (uint32, error) {
+	var raw [4]byte
+	for range 8 {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return 0, err
+		}
+		loginKey := binary.LittleEndian.Uint32(raw[:])
+		if loginKey != 0 {
+			return loginKey, nil
+		}
+	}
+
+	return 0, errors.New("failed to generate non-zero login key")
+}
+
+func ticketEmpire(ticket loginticket.Ticket) uint8 {
+	if ticket.Empire != 0 {
+		return ticket.Empire
+	}
+	for _, character := range ticket.Characters {
+		if character.ID != 0 && character.Empire != 0 {
+			return character.Empire
+		}
+	}
+	return 0
+}
+
+func slashGameCommand(message string) (string, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return "", false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) == 0 {
+		return "", false
+	}
+	switch fields[0] {
+	case "quit", "logout", "phase_select", "restart_here", "restart_town":
+		return fields[0], true
+	default:
+		return "", false
+	}
+}
+
+func slashInventoryMoveCommand(message string) (inventory.SlotIndex, inventory.SlotIndex, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return 0, 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) != 3 || fields[0] != "inventory_move" {
+		return 0, 0, false
+	}
+	from, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil {
+		return 0, 0, false
+	}
+	to, err := strconv.ParseUint(fields[2], 10, 16)
+	if err != nil {
+		return 0, 0, false
+	}
+	return inventory.SlotIndex(from), inventory.SlotIndex(to), true
+}
+
+func slashEquipItemCommand(message string) (inventory.SlotIndex, inventory.EquipmentSlot, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return 0, inventory.EquipmentSlotNone, false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) != 3 || fields[0] != "equip_item" {
+		return 0, inventory.EquipmentSlotNone, false
+	}
+	from, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil {
+		return 0, inventory.EquipmentSlotNone, false
+	}
+	equipSlot, ok := inventory.ParseEquipmentSlot(fields[2])
+	if !ok || !equipSlot.Valid() {
+		return 0, inventory.EquipmentSlotNone, false
+	}
+	return inventory.SlotIndex(from), equipSlot, true
+}
+
+func slashUnequipItemCommand(message string) (inventory.EquipmentSlot, inventory.SlotIndex, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return inventory.EquipmentSlotNone, 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) != 3 || fields[0] != "unequip_item" {
+		return inventory.EquipmentSlotNone, 0, false
+	}
+	equipSlot, ok := inventory.ParseEquipmentSlot(fields[1])
+	if !ok || !equipSlot.Valid() {
+		return inventory.EquipmentSlotNone, 0, false
+	}
+	to, err := strconv.ParseUint(fields[2], 10, 16)
+	if err != nil {
+		return inventory.EquipmentSlotNone, 0, false
+	}
+	return equipSlot, inventory.SlotIndex(to), true
+}
+
+func slashUseItemCommand(message string) (inventory.SlotIndex, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) != 2 || fields[0] != "use_item" {
+		return 0, false
+	}
+	slot, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return inventory.SlotIndex(slot), true
+}
+
+func slashShopBuyCommand(message string) (uint16, bool) {
+	if !strings.HasPrefix(message, "/") {
+		return 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(message[1:]))
+	if len(fields) != 2 || fields[0] != "shop_buy" {
+		return 0, false
+	}
+	slot, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(slot), true
+}
+
+func ticketLoginSuccessPacket(ticket loginticket.Ticket, addr uint32, port uint16) loginproto.LoginSuccess4Packet {
+	packet := loginproto.LoginSuccess4Packet{
+		Handle:    0x11223344,
+		RandomKey: 0x55667788,
+	}
+
+	for i, character := range ticket.Characters {
+		if i >= loginproto.PlayerCount {
+			break
+		}
+
+		packet.Players[i] = loginproto.SimplePlayer{
+			ID:          character.ID,
+			Name:        character.Name,
+			Job:         character.Job,
+			Level:       character.Level,
+			PlayMinutes: character.PlayMinutes,
+			ST:          character.ST,
+			HT:          character.HT,
+			DX:          character.DX,
+			IQ:          character.IQ,
+			MainPart:    character.MainPart,
+			ChangeName:  character.ChangeName,
+			HairPart:    character.HairPart,
+			Dummy:       character.Dummy,
+			X:           character.X,
+			Y:           character.Y,
+			Addr:        addr,
+			Port:        port,
+			SkillGroup:  character.SkillGroup,
+		}
+		packet.GuildIDs[i] = character.GuildID
+		packet.GuildNames[i] = character.GuildName
+	}
+
+	return packet
+}
+
+func ticketMainCharacterPacket(character loginticket.Character) worldproto.MainCharacterPacket {
+	return worldproto.MainCharacterPacket{
+		VID:        character.VID,
+		RaceNum:    character.RaceNum,
+		Name:       character.Name,
+		BGMName:    "",
+		BGMVolume:  math.Float32frombits(0),
+		X:          character.X,
+		Y:          character.Y,
+		Z:          character.Z,
+		Empire:     character.Empire,
+		SkillGroup: character.SkillGroup,
+	}
+}
+
+func ticketPlayerPointsPacket(character loginticket.Character) worldproto.PlayerPointsPacket {
+	return worldproto.PlayerPointsPacket{Points: character.Points}
+}
+
+func ticketCharacterAddPacket(character loginticket.Character) worldproto.CharacterAddPacket {
+	return worldproto.CharacterAddPacket{
+		VID:         character.VID,
+		Angle:       90.5,
+		X:           character.X,
+		Y:           character.Y,
+		Z:           character.Z,
+		Type:        6,
+		RaceNum:     character.RaceNum,
+		MovingSpeed: 150,
+		AttackSpeed: 100,
+		StateFlag:   2,
+		AffectFlags: [worldproto.AffectFlagCount]uint32{0x11111111, 0x22222222},
+	}
+}
+
+func ticketCharacterAdditionalInfoPacket(character loginticket.Character) worldproto.CharacterAdditionalInfoPacket {
+	return worldproto.CharacterAdditionalInfoPacket{
+		VID:       character.VID,
+		Name:      character.Name,
+		Parts:     ticketCharacterAppearanceParts(character),
+		Empire:    character.Empire,
+		GuildID:   character.GuildID,
+		Level:     uint32(character.Level),
+		Alignment: 0,
+		PKMode:    0,
+		MountVnum: 0,
+	}
+}
+
+func ticketCharacterUpdatePacket(character loginticket.Character) worldproto.CharacterUpdatePacket {
+	return worldproto.CharacterUpdatePacket{
+		VID:         character.VID,
+		Parts:       ticketCharacterAppearanceParts(character),
+		MovingSpeed: 150,
+		AttackSpeed: 100,
+		StateFlag:   2,
+		AffectFlags: [worldproto.AffectFlagCount]uint32{0x11111111, 0x22222222},
+		GuildID:     character.GuildID,
+		Alignment:   0,
+		PKMode:      0,
+		MountVnum:   0,
+	}
+}
+
+func ticketCharacterAppearanceParts(character loginticket.Character) [worldproto.CharacterEquipmentPartCount]uint16 {
+	parts := [worldproto.CharacterEquipmentPartCount]uint16{character.MainPart, 0, 0, character.HairPart}
+	for _, instance := range character.Equipment {
+		if !instance.Equipped {
+			continue
+		}
+		switch instance.EquipSlot {
+		case inventory.EquipmentSlotBody:
+			parts[0] = uint16(instance.Vnum)
+		case inventory.EquipmentSlotWeapon:
+			parts[1] = uint16(instance.Vnum)
+		case inventory.EquipmentSlotHead:
+			parts[2] = uint16(instance.Vnum)
+		}
+	}
+	return parts
+}
+
+func projectedAppearanceStablePeerFrames(character loginticket.Character, slot inventory.EquipmentSlot) [][]byte {
+	if !projectedAppearanceEquipmentSlot(slot) {
+		return nil
+	}
+	return [][]byte{worldproto.EncodeCharacterUpdate(ticketCharacterUpdatePacket(character))}
+}
+
+func projectedAppearanceEquipmentSlot(slot inventory.EquipmentSlot) bool {
+	switch slot {
+	case inventory.EquipmentSlotBody, inventory.EquipmentSlotWeapon, inventory.EquipmentSlotHead:
+		return true
+	default:
+		return false
+	}
+}
+
+func ticketPlayerPointChangePacket(character loginticket.Character) worldproto.PlayerPointChangePacket {
+	return worldproto.PlayerPointChangePacket{
+		VID:    character.VID,
+		Type:   bootstrapPlayerPointType,
+		Amount: character.Points[bootstrapPlayerPointValueIndex],
+		Value:  character.Points[bootstrapPlayerPointValueIndex],
+	}
+}
+
+func buildSelectedItemBootstrapFrames(character loginticket.Character) ([][]byte, error) {
+	if len(character.Inventory) == 0 && len(character.Equipment) == 0 {
+		return nil, nil
+	}
+
+	frames := make([][]byte, 0, len(character.Inventory)+len(character.Equipment))
+	carried := append([]inventory.ItemInstance(nil), character.Inventory...)
+	sort.Slice(carried, func(i int, j int) bool {
+		return carried[i].Slot < carried[j].Slot
+	})
+	for _, instance := range carried {
+		raw, err := encodeBootstrapInventoryItemFrame(instance)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, raw)
+	}
+	equipped := append([]inventory.ItemInstance(nil), character.Equipment...)
+	sort.Slice(equipped, func(i int, j int) bool {
+		leftPosition, leftOK := equipmentBootstrapPosition(equipped[i].EquipSlot)
+		rightPosition, rightOK := equipmentBootstrapPosition(equipped[j].EquipSlot)
+		if !leftOK || !rightOK {
+			return equipped[i].EquipSlot < equipped[j].EquipSlot
+		}
+		return leftPosition.Cell < rightPosition.Cell
+	})
+	for _, instance := range equipped {
+		raw, err := encodeBootstrapEquipmentItemFrame(instance)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, raw)
+	}
+	return frames, nil
+}
+
+func inventoryMoveResultFrames(result inventory.MoveResult) ([][]byte, error) {
+	if !result.Changed {
+		return nil, nil
+	}
+	frames := make([][]byte, 0, 2)
+	if result.CountOnly {
+		if result.FromOccupied {
+			frame, err := encodeInventoryItemUpdateFrame(result.FromItem)
+			if err != nil {
+				return nil, err
+			}
+			frames = append(frames, frame)
+		} else {
+			frames = append(frames, itemproto.EncodeDel(itemproto.DelPacket{Position: itemproto.InventoryPosition(uint16(result.From))}))
+		}
+		if result.ToOccupied {
+			frame, err := encodeInventoryItemUpdateFrame(result.ToItem)
+			if err != nil {
+				return nil, err
+			}
+			frames = append(frames, frame)
+		}
+		return frames, nil
+	}
+	if result.FromOccupied {
+		frame, err := encodeBootstrapInventoryItemFrame(result.FromItem)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame)
+	} else {
+		frames = append(frames, itemproto.EncodeDel(itemproto.DelPacket{Position: itemproto.InventoryPosition(uint16(result.From))}))
+	}
+	if result.ToOccupied {
+		frame, err := encodeBootstrapInventoryItemFrame(result.ToItem)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame)
+	}
+	return frames, nil
+}
+
+func encodeInventoryItemUpdateFrame(item inventory.ItemInstance) ([]byte, error) {
+	position, err := itemproto.CarriedInventoryPosition(uint16(item.Slot))
+	if err != nil {
+		return nil, err
+	}
+	return itemproto.EncodeUpdate(itemproto.UpdatePacket{Position: position, Count: uint8(item.Count)}), nil
+}
+
+func equipResultFrames(character loginticket.Character, from inventory.SlotIndex, equippedItem inventory.ItemInstance, pointChange *player.PointChangeResult) ([][]byte, error) {
+	setFrame, err := encodeBootstrapEquipmentItemFrame(equippedItem)
+	if err != nil {
+		return nil, err
+	}
+	frames := make([][]byte, 0, 4)
+	frames = append(frames,
+		itemproto.EncodeDel(itemproto.DelPacket{Position: itemproto.InventoryPosition(uint16(from))}),
+		setFrame,
+	)
+	if pointChange != nil {
+		frames = append(frames, encodePlayerPointChangeFrame(character.VID, *pointChange))
+	}
+	frames = append(frames, worldproto.EncodeCharacterUpdate(ticketCharacterUpdatePacket(character)))
+	return frames, nil
+}
+
+func unequipResultFrames(character loginticket.Character, from inventory.EquipmentSlot, inventoryItem inventory.ItemInstance, pointChange *player.PointChangeResult) ([][]byte, error) {
+	position, ok := equipmentBootstrapPosition(from)
+	if !ok {
+		return nil, fmt.Errorf("bootstrap equipment slot unsupported: %s", from.String())
+	}
+	setFrame, err := encodeBootstrapInventoryItemFrame(inventoryItem)
+	if err != nil {
+		return nil, err
+	}
+	frames := make([][]byte, 0, 4)
+	frames = append(frames,
+		itemproto.EncodeDel(itemproto.DelPacket{Position: position}),
+		setFrame,
+	)
+	if pointChange != nil {
+		frames = append(frames, encodePlayerPointChangeFrame(character.VID, *pointChange))
+	}
+	frames = append(frames, worldproto.EncodeCharacterUpdate(ticketCharacterUpdatePacket(character)))
+	return frames, nil
+}
+
+func itemUseResultFrames(character loginticket.Character, result player.ItemUseResult) ([][]byte, error) {
+	position, err := itemproto.CarriedInventoryPosition(uint16(result.Slot))
+	if err != nil {
+		return nil, err
+	}
+	frames := make([][]byte, 0, 3)
+	frames = append(frames, encodePlayerPointChangeFrame(character.VID, player.PointChangeResult{
+		PointType:   result.PointType,
+		PointAmount: result.PointAmount,
+		PointValue:  result.PointValue,
+	}))
+	if result.ItemRemoved {
+		frames = append(frames, itemproto.EncodeDel(itemproto.DelPacket{Position: position}))
+	} else {
+		setFrame, err := encodeBootstrapItemFrame(position, result.Item)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, setFrame)
+	}
+	frames = append(frames, chatproto.EncodeChatDelivery(chatproto.ChatDeliveryPacket{Type: chatproto.ChatTypeInfo, Message: result.EffectMessage}))
+	return frames, nil
+}
+
+func contentPracticeMobRetaliationPointChange(runtime *gameRuntime, selectedPlayer *player.Runtime, actor StaticActorSnapshot, targetDied bool) (player.PointChangeResult, bool, bool) {
+	if selectedPlayer == nil || targetDied {
+		return player.PointChangeResult{}, false, false
+	}
+	if actor.SpawnGroupRef == "" && runtime != nil {
+		currentActors := runtime.StaticActors()
+		if idx := staticActorSnapshotIndex(currentActors, actor.EntityID); idx >= 0 {
+			actor = currentActors[idx]
+		}
+	}
+	if actor.SpawnGroupRef == "" || actor.CombatProfile != worldruntime.StaticActorCombatProfileTrainingDummy {
+		return player.PointChangeResult{}, false, false
+	}
+	currentPointValue := selectedPlayer.LiveCharacter().Points[bootstrapPlayerPointValueIndex]
+	if currentPointValue <= 0 {
+		return player.PointChangeResult{}, false, false
+	}
+	pointDelta := bootstrapPracticeMobRetaliationPointDelta
+	if pointDelta < 0 {
+		minimumDelta := -currentPointValue
+		if pointDelta < minimumDelta {
+			pointDelta = minimumDelta
+		}
+	}
+	if pointDelta == 0 {
+		return player.PointChangeResult{}, false, false
+	}
+	pointChange, ok := selectedPlayer.ApplyPointDelta(bootstrapPlayerPointType, bootstrapPlayerPointValueIndex, pointDelta)
+	return pointChange, ok, ok && pointChange.PointValue == 0
+}
+
+func encodePlayerPointChangeFrame(vid uint32, result player.PointChangeResult) []byte {
+	return worldproto.EncodePlayerPointChange(worldproto.PlayerPointChangePacket{
+		VID:    vid,
+		Type:   result.PointType,
+		Amount: result.PointAmount,
+		Value:  result.PointValue,
+	})
+}
+
+func merchantBuyResultFrames(result player.MerchantBuyResult, packetShopFrames bool) ([][]byte, error) {
+	changes := result.ItemChanges
+	if len(changes) == 0 && len(result.Items) != 0 {
+		changes = make([]player.MerchantBuyItemChange, 0, len(result.Items))
+		for _, item := range result.Items {
+			changes = append(changes, player.MerchantBuyItemChange{Item: item, Created: true})
+		}
+	}
+	frames := make([][]byte, 0, len(changes)+1)
+	for _, change := range changes {
+		if change.Created {
+			setFrame, err := encodeBootstrapInventoryItemFrame(change.Item)
+			if err != nil {
+				return nil, err
+			}
+			frames = append(frames, setFrame)
+			continue
+		}
+		position, err := itemproto.CarriedInventoryPosition(uint16(change.Item.Slot))
+		if err != nil {
+			return nil, err
+		}
+		updateFrame, err := encodeBootstrapItemUpdateFrame(position, change.Item)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, updateFrame)
+	}
+	if !packetShopFrames {
+		frames = append(frames, shopproto.EncodeServerOK())
+	}
+	return frames, nil
+}
+
+func merchantSellCreditForSlot(templates map[uint32]itemcatalog.Template, selectedPlayer *player.Runtime, slot inventory.SlotIndex, soldCount uint16) (uint64, bool) {
+	if selectedPlayer == nil || soldCount == 0 {
+		return 0, false
+	}
+	for _, item := range selectedPlayer.LiveInventory() {
+		if item.Equipped || item.Slot != slot {
+			continue
+		}
+		template, ok := templates[item.Vnum]
+		if !ok {
+			return 0, false
+		}
+		return player.MerchantSellCredit(template, soldCount)
+	}
+	return 0, false
+}
+
+func merchantSellResultFrames(character loginticket.Character, result player.MerchantSellResult) ([][]byte, error) {
+	position, err := itemproto.CarriedInventoryPosition(uint16(result.Slot))
+	if err != nil {
+		return nil, err
+	}
+	frames := make([][]byte, 0, 3)
+	if result.ItemRemoved {
+		frames = append(frames, itemproto.EncodeDel(itemproto.DelPacket{Position: position}))
+	} else {
+		updateFrame, err := encodeBootstrapItemUpdateFrame(position, result.Item)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, updateFrame)
+	}
+	if result.Gold < result.GoldBefore || result.Gold > uint64(math.MaxInt32) || result.Gold-result.GoldBefore > uint64(math.MaxInt32) {
+		return nil, fmt.Errorf("merchant sell gold point-change out of range")
+	}
+	frames = append(frames, worldproto.EncodePlayerPointChange(worldproto.PlayerPointChangePacket{
+		VID:    character.VID,
+		Type:   bootstrapGoldPointType,
+		Amount: int32(result.Gold - result.GoldBefore),
+		Value:  int32(result.Gold),
+	}))
+	return frames, nil
+}
+
+func merchantBuyFailureFrames(failure player.MerchantBuyFailure, packetFailureFrames bool) ([][]byte, bool) {
+	switch failure {
+	case player.MerchantBuyFailureInsufficientGold:
+		return [][]byte{shopproto.EncodeServerNotEnoughMoney()}, true
+	case player.MerchantBuyFailureNoValidPlacement:
+		return [][]byte{shopproto.EncodeServerInventoryFull()}, true
+	case player.MerchantBuyFailureInvalid:
+		return [][]byte{shopproto.EncodeServerInvalidPos()}, true
+	}
+	return nil, false
+}
+
+func merchantShopStartPacket(ownerVID uint32, definition InteractionDefinition) (shopproto.ServerStartPacket, bool) {
+	if !interactionstore.ValidDefinition(definition) || definition.Kind != interactionstore.KindShopPreview {
+		return shopproto.ServerStartPacket{}, false
+	}
+	packet := shopproto.ServerStartPacket{OwnerVID: ownerVID}
+	for _, entry := range definition.Catalog {
+		if entry.Slot >= shopproto.ShopHostItemMax {
+			return shopproto.ServerStartPacket{}, false
+		}
+		if entry.Price > uint64(^uint32(0)) || entry.Count > uint16(^uint8(0)) {
+			return shopproto.ServerStartPacket{}, false
+		}
+		packet.Items[entry.Slot] = shopproto.ItemEntry{
+			Vnum:       entry.ItemVnum,
+			Price:      uint32(entry.Price),
+			Count:      uint8(entry.Count),
+			DisplayPos: uint8(entry.Slot),
+		}
+	}
+	return packet, true
+}
+
+func encodeBootstrapInventoryItemFrame(instance inventory.ItemInstance) ([]byte, error) {
+	if err := instance.Validate(); err != nil {
+		return nil, err
+	}
+	if instance.Equipped {
+		return nil, fmt.Errorf("bootstrap inventory item must be unequipped: %d", instance.ID)
+	}
+	position, err := itemproto.CarriedInventoryPosition(uint16(instance.Slot))
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap inventory slot out of range: %d", instance.Slot)
+	}
+	return encodeBootstrapItemFrame(position, instance)
+}
+
+func encodeBootstrapEquipmentItemFrame(instance inventory.ItemInstance) ([]byte, error) {
+	if err := instance.Validate(); err != nil {
+		return nil, err
+	}
+	if !instance.Equipped {
+		return nil, fmt.Errorf("bootstrap equipment item must be equipped: %d", instance.ID)
+	}
+	position, ok := equipmentBootstrapPosition(instance.EquipSlot)
+	if !ok {
+		return nil, fmt.Errorf("bootstrap equipment slot unsupported: %s", instance.EquipSlot.String())
+	}
+	return encodeBootstrapItemFrame(position, instance)
+}
+
+func encodeBootstrapItemFrame(position itemproto.Position, instance inventory.ItemInstance) ([]byte, error) {
+	if instance.Count > 255 {
+		return nil, fmt.Errorf("bootstrap item count exceeds legacy uint8: %d", instance.Count)
+	}
+	return itemproto.EncodeSet(itemproto.SetPacket{
+		Position: position,
+		Vnum:     instance.Vnum,
+		Count:    uint8(instance.Count),
+	}), nil
+}
+
+func encodeBootstrapItemUpdateFrame(position itemproto.Position, instance inventory.ItemInstance) ([]byte, error) {
+	if instance.Count > 255 {
+		return nil, fmt.Errorf("bootstrap item count exceeds legacy uint8: %d", instance.Count)
+	}
+	return itemproto.EncodeUpdate(itemproto.UpdatePacket{
+		Position: position,
+		Count:    uint8(instance.Count),
+	}), nil
+}
+
+func equipmentBootstrapPosition(slot inventory.EquipmentSlot) (itemproto.Position, bool) {
+	wearIndex, ok := equipmentBootstrapWearIndex(slot)
+	if !ok {
+		return itemproto.Position{}, false
+	}
+	position, err := itemproto.EquipmentPosition(wearIndex)
+	if err != nil {
+		return itemproto.Position{}, false
+	}
+	return position, true
+}
+
+func equipmentBootstrapWearIndex(slot inventory.EquipmentSlot) (uint16, bool) {
+	const costumeHairWearIndex uint16 = 20
+	var wearIndex uint16
+	switch slot {
+	case inventory.EquipmentSlotBody:
+		wearIndex = 0
+	case inventory.EquipmentSlotHead:
+		wearIndex = 1
+	case inventory.EquipmentSlotShoes:
+		wearIndex = 2
+	case inventory.EquipmentSlotWrist:
+		wearIndex = 3
+	case inventory.EquipmentSlotWeapon:
+		wearIndex = 4
+	case inventory.EquipmentSlotNeck:
+		wearIndex = 5
+	case inventory.EquipmentSlotEar:
+		wearIndex = 6
+	case inventory.EquipmentSlotUnique1:
+		wearIndex = 7
+	case inventory.EquipmentSlotUnique2:
+		wearIndex = 8
+	case inventory.EquipmentSlotArrow:
+		wearIndex = 9
+	case inventory.EquipmentSlotShield:
+		wearIndex = 10
+	case inventory.EquipmentSlotHair:
+		wearIndex = costumeHairWearIndex
+	default:
+		return 0, false
+	}
+	return wearIndex, true
+}
+
+func ticketMoveAckPacket(character loginticket.Character, packet movep.MovePacket) movep.MoveAckPacket {
+	return movep.MoveAckPacket{
+		Func:     packet.Func,
+		Arg:      packet.Arg,
+		Rot:      packet.Rot,
+		VID:      character.VID,
+		X:        packet.X,
+		Y:        packet.Y,
+		Time:     packet.Time,
+		Duration: 250,
+	}
+}
+
+func ticketSyncPositionAckPacket(character loginticket.Character) movep.SyncPositionAckPacket {
+	return movep.SyncPositionAckPacket{Elements: []movep.SyncPositionElement{{VID: character.VID, X: character.X, Y: character.Y}}}
+}
+
+func ticketActorChatDeliveryPacket(character loginticket.Character, packet chatproto.ClientChatPacket) chatproto.ChatDeliveryPacket {
+	return chatproto.ChatDeliveryPacket{
+		Type:    packet.Type,
+		VID:     character.VID,
+		Empire:  0,
+		Message: fmt.Sprintf("%s : %s", character.Name, packet.Message),
+	}
+}
+
+func ticketSystemChatDeliveryPacket(packet chatproto.ClientChatPacket) chatproto.ChatDeliveryPacket {
+	return chatproto.ChatDeliveryPacket{
+		Type:    packet.Type,
+		VID:     0,
+		Empire:  0,
+		Message: packet.Message,
+	}
+}
+
+func ticketWhisperDeliveryPacket(character loginticket.Character, packet chatproto.ClientWhisperPacket) chatproto.ServerWhisperPacket {
+	return chatproto.ServerWhisperPacket{
+		Type:     chatproto.WhisperTypeChat,
+		FromName: character.Name,
+		Message:  packet.Message,
+	}
+}
+
+func ticketWhisperNotExistPacket(target string) chatproto.ServerWhisperPacket {
+	return chatproto.ServerWhisperPacket{
+		Type:     chatproto.WhisperTypeNotExist,
+		FromName: target,
+	}
+}
+
+func ticketPlayerCreateSuccessPacket(character loginticket.Character, index uint8, addr uint32, port uint16) worldproto.PlayerCreateSuccessPacket {
+	return worldproto.PlayerCreateSuccessPacket{
+		Index: index,
+		Player: loginproto.SimplePlayer{
+			ID:          character.ID,
+			Name:        character.Name,
+			Job:         character.Job,
+			Level:       character.Level,
+			PlayMinutes: character.PlayMinutes,
+			ST:          character.ST,
+			HT:          character.HT,
+			DX:          character.DX,
+			IQ:          character.IQ,
+			MainPart:    character.MainPart,
+			ChangeName:  character.ChangeName,
+			HairPart:    character.HairPart,
+			Dummy:       character.Dummy,
+			X:           character.X,
+			Y:           character.Y,
+			Addr:        addr,
+			Port:        port,
+			SkillGroup:  character.SkillGroup,
+		},
+	}
+}
+
+func createCharacterInTicket(ticket *loginticket.Ticket, packet worldproto.CharacterCreatePacket, empire uint8) (loginticket.Character, uint8, bool) {
+	if ticket == nil || packet.Index >= loginproto.PlayerCount {
+		return loginticket.Character{}, 0, false
+	}
+	if !isValidEmpire(empire) {
+		return loginticket.Character{}, 0, false
+	}
+	if !isValidCharacterName(packet.Name) || !isValidCreateRace(packet.RaceNum) || packet.Shape > 1 {
+		return loginticket.Character{}, 0, false
+	}
+	if hasDuplicateCharacterName(ticket.Characters, packet.Name) {
+		return loginticket.Character{}, 1, false
+	}
+
+	index := int(packet.Index)
+	if index < len(ticket.Characters) && ticket.Characters[index].ID != 0 {
+		return loginticket.Character{}, 0, false
+	}
+	if len(ticket.Characters) <= index {
+		extended := make([]loginticket.Character, index+1)
+		copy(extended, ticket.Characters)
+		ticket.Characters = extended
+	}
+
+	character := buildCreatedCharacter(nextCharacterID(ticket.Characters), nextCharacterVID(ticket.Characters), packet, empire)
+	ticket.Characters[index] = character
+	return character, 0, true
+}
+
+type initialCharacterStats struct {
+	ST    uint8
+	HT    uint8
+	DX    uint8
+	IQ    uint8
+	MaxHP int32
+	MaxSP int32
+}
+
+func buildCreatedCharacter(id uint32, vid uint32, packet worldproto.CharacterCreatePacket, empire uint8) loginticket.Character {
+	stats := initialStatsForRace(packet.RaceNum)
+	mapIndex, x, y := legacyCreatePositionForEmpire(empire)
+	points := initialPointsForRace(packet.RaceNum)
+	return loginticket.Character{
+		ID:          id,
+		VID:         vid,
+		Name:        packet.Name,
+		Job:         uint8(packet.RaceNum),
+		RaceNum:     packet.RaceNum,
+		Level:       1,
+		PlayMinutes: 0,
+		ST:          stats.ST,
+		HT:          stats.HT,
+		DX:          stats.DX,
+		IQ:          stats.IQ,
+		MainPart:    uint16(packet.Shape),
+		ChangeName:  0,
+		HairPart:    0,
+		Dummy:       [4]byte{},
+		X:           x,
+		Y:           y,
+		Z:           0,
+		MapIndex:    mapIndex,
+		Empire:      empire,
+		SkillGroup:  0,
+		Points:      points,
+	}
+}
+
+func legacyCreatePositionForEmpire(empire uint8) (uint32, int32, int32) {
+	switch empire {
+	case 1:
+		return bootstrapMapIndex, 459800, 953900
+	case 2:
+		return 21, 52070, 166600
+	case 3:
+		return 41, 957300, 255200
+	default:
+		return bootstrapMapIndex, 459800, 953900
+	}
+}
+
+func initialStatsForRace(race uint16) initialCharacterStats {
+	switch race {
+	case 0, 4:
+		return initialCharacterStats{ST: 6, HT: 4, DX: 3, IQ: 3, MaxHP: 600, MaxSP: 200}
+	case 1, 5:
+		return initialCharacterStats{ST: 4, HT: 3, DX: 6, IQ: 3, MaxHP: 650, MaxSP: 200}
+	case 2, 6:
+		return initialCharacterStats{ST: 5, HT: 3, DX: 3, IQ: 5, MaxHP: 650, MaxSP: 200}
+	case 3, 7:
+		return initialCharacterStats{ST: 3, HT: 4, DX: 3, IQ: 6, MaxHP: 700, MaxSP: 200}
+	default:
+		return initialCharacterStats{}
+	}
+}
+
+func initialPointsForRace(race uint16) [worldproto.PointCount]int32 {
+	stats := initialStatsForRace(race)
+	var points [worldproto.PointCount]int32
+	points[0] = 1
+	points[1] = stats.MaxHP
+	points[2] = stats.MaxSP
+	return points
+}
+
+func nextCharacterID(characters []loginticket.Character) uint32 {
+	var maxID uint32
+	for _, character := range characters {
+		if character.ID > maxID {
+			maxID = character.ID
+		}
+	}
+	if maxID == 0 {
+		return 1
+	}
+	return maxID + 1
+}
+
+func nextCharacterVID(characters []loginticket.Character) uint32 {
+	var maxVID uint32
+	for _, character := range characters {
+		if character.VID > maxVID {
+			maxVID = character.VID
+		}
+	}
+	if maxVID == 0 {
+		return 0x01020304
+	}
+	return maxVID + 1
+}
+
+func isValidEmpire(empire uint8) bool {
+	switch empire {
+	case 1, 2, 3:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAnyCharacters(characters []loginticket.Character) bool {
+	for _, character := range characters {
+		if character.ID != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidCreateRace(race uint16) bool {
+	switch race {
+	case 0, 1, 2, 3, 4, 5, 6, 7:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidCharacterName(name string) bool {
+	if name == "" || len(name) >= worldproto.CharacterNameFieldSize {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func hasDuplicateCharacterName(characters []loginticket.Character, name string) bool {
+	for _, character := range characters {
+		if character.ID != 0 && strings.EqualFold(character.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func stubCharacters() []loginticket.Character {
+	first := loginticket.Character{
+		ID:          1,
+		VID:         0x01020304,
+		Name:        "MkmkWar",
+		Job:         0,
+		RaceNum:     0,
+		Level:       15,
+		PlayMinutes: 4321,
+		ST:          6,
+		HT:          5,
+		DX:          4,
+		IQ:          3,
+		MainPart:    101,
+		ChangeName:  0,
+		HairPart:    201,
+		Dummy:       [4]byte{1, 2, 3, 4},
+		X:           bootstrapShinsooYonganStartX,
+		Y:           bootstrapShinsooYonganStartY,
+		Z:           0,
+		MapIndex:    bootstrapMapIndex,
+		Empire:      2,
+		SkillGroup:  1,
+		GuildID:     10,
+		GuildName:   "Alpha",
+	}
+	first.Points[0] = 15
+	first.Points[1] = 1234
+	first.Points[2] = 5678
+	first.Points[3] = 900
+	first.Points[4] = 1000
+	first.Points[5] = 200
+	first.Points[6] = 300
+	first.Points[7] = 999999
+	first.Points[8] = 50
+
+	second := loginticket.Character{
+		ID:          2,
+		VID:         0x01020305,
+		Name:        "MkmkSura",
+		Job:         3,
+		RaceNum:     3,
+		Level:       12,
+		PlayMinutes: 2100,
+		ST:          4,
+		HT:          5,
+		DX:          3,
+		IQ:          8,
+		MainPart:    102,
+		ChangeName:  0,
+		HairPart:    202,
+		Dummy:       [4]byte{5, 6, 7, 8},
+		X:           1200,
+		Y:           2100,
+		Z:           0,
+		MapIndex:    bootstrapMapIndex,
+		Empire:      2,
+		SkillGroup:  2,
+	}
+	second.Points[0] = 12
+	second.Points[1] = 900
+	second.Points[2] = 1800
+	second.Points[3] = 700
+	second.Points[4] = 800
+	second.Points[5] = 150
+	second.Points[6] = 120
+	second.Points[7] = 500000
+	second.Points[8] = 20
+
+	return []loginticket.Character{first, second}
+}
+
+func (r *gameRuntime) loadInteractionDefinitions() error {
+	if r == nil || r.interactionStore == nil {
+		return nil
+	}
+	snapshot, err := r.interactionStore.Load()
+	if err != nil {
+		if errors.Is(err, interactionstore.ErrSnapshotNotFound) {
+			r.interactionDefinitionMu.Lock()
+			r.interactionDefinitions = nil
+			r.interactionDefinitionMu.Unlock()
+			return nil
+		}
+		return err
+	}
+	if err := r.validateInteractionDefinitions(snapshot); err != nil {
+		return err
+	}
+	definitions := buildInteractionDefinitionIndex(snapshot)
+	r.interactionDefinitionMu.Lock()
+	r.interactionDefinitions = definitions
+	r.interactionDefinitionMu.Unlock()
+	return nil
+}
+
+func (r *gameRuntime) loadItemTemplates() error {
+	if r == nil || r.itemStore == nil {
+		return nil
+	}
+	snapshot, err := r.itemStore.Load()
+	if err != nil {
+		if errors.Is(err, itemcatalog.ErrSnapshotNotFound) {
+			r.itemTemplates = buildItemTemplateIndex(defaultBootstrapItemTemplateSnapshot())
+			return nil
+		}
+		return err
+	}
+	r.itemTemplates = buildItemTemplateIndex(snapshot)
+	return nil
+}
+
+func (r *gameRuntime) loadPersistedStaticActors() error {
+	if r == nil || r.staticStore == nil || r.sharedWorld == nil {
+		return nil
+	}
+	snapshot, err := r.staticStore.Load()
+	if err != nil {
+		if errors.Is(err, staticstore.ErrSnapshotNotFound) {
+			return nil
+		}
+		return err
+	}
+	for _, actor := range snapshot.StaticActors {
+		if !r.interactionDefinitionExists(actor.InteractionKind, actor.InteractionRef) {
+			return fmt.Errorf("%w: validate static actor interaction refs", staticstore.ErrInvalidSnapshot)
+		}
+		if _, ok := r.sharedWorld.registerStaticActor(actor.EntityID, actor.Name, actor.MapIndex, actor.X, actor.Y, actor.RaceNum, actor.InteractionKind, actor.InteractionRef, actor.CombatProfile, actor.SpawnGroupRef); !ok {
+			return fmt.Errorf("%w: apply static actor snapshot", staticstore.ErrInvalidSnapshot)
+		}
+	}
+	return nil
+}
+
+func buildInteractionDefinitionIndex(snapshot interactionstore.Snapshot) map[string]interactionstore.Definition {
+	if len(snapshot.Definitions) == 0 {
+		return nil
+	}
+	definitions := make(map[string]interactionstore.Definition, len(snapshot.Definitions))
+	for _, definition := range snapshot.Definitions {
+		definition = interactionstore.NormalizeDefinition(definition)
+		definitions[interactionDefinitionKey(definition.Kind, definition.Ref)] = definition
+	}
+	return definitions
+}
+
+func buildItemTemplateIndex(snapshot itemcatalog.Snapshot) map[uint32]itemcatalog.Template {
+	if len(snapshot.Templates) == 0 {
+		return nil
+	}
+	templates := make(map[uint32]itemcatalog.Template, len(snapshot.Templates))
+	for _, template := range snapshot.Templates {
+		templates[template.Vnum] = template
+	}
+	return templates
+}
+
+func defaultBootstrapItemTemplateSnapshot() itemcatalog.Snapshot {
+	return itemcatalog.Snapshot{Templates: []itemcatalog.Template{
+		{Vnum: 11200, Name: "Wooden Sword", Stackable: false, MaxCount: 1, EquipSlot: inventory.EquipmentSlotWeapon.String()},
+		{
+			Vnum:      12200,
+			Name:      "Practice Blade",
+			Stackable: false,
+			MaxCount:  1,
+			EquipSlot: inventory.EquipmentSlotWeapon.String(),
+			EquipEffect: &itemcatalog.PointEffect{
+				PointType:  bootstrapPlayerPointType,
+				PointIndex: bootstrapPlayerPointValueIndex,
+				PointDelta: 10,
+			},
+		},
+		{
+			Vnum:         27001,
+			Name:         "Small Red Potion",
+			Stackable:    true,
+			MaxCount:     200,
+			ShopBuyPrice: 5,
+			UseEffect:    &itemcatalog.UseEffect{PointType: bootstrapPlayerPointType, PointIndex: bootstrapPlayerPointValueIndex, PointDelta: 50, Message: "consume:27001:+50"},
+		},
+	}}
+}
+
+func (r *gameRuntime) resolveRuntimeUseTemplate(selectedPlayer *player.Runtime, slot inventory.SlotIndex) (itemcatalog.Template, bool) {
+	if r == nil || selectedPlayer == nil {
+		return itemcatalog.Template{}, false
+	}
+	for _, item := range selectedPlayer.LiveInventory() {
+		if item.Equipped || item.Slot != slot {
+			continue
+		}
+		template, ok := r.itemTemplates[item.Vnum]
+		if !ok || !itemcatalog.ValidTemplate(template) || template.UseEffect == nil {
+			return itemcatalog.Template{}, false
+		}
+		return template, true
+	}
+	return itemcatalog.Template{}, false
+}
+
+func (r *gameRuntime) resolveRuntimeEquipTemplate(selectedPlayer *player.Runtime, slot inventory.SlotIndex, equipSlot inventory.EquipmentSlot) (itemcatalog.Template, bool) {
+	if r == nil || selectedPlayer == nil || !equipSlot.Valid() {
+		return itemcatalog.Template{}, false
+	}
+	for _, item := range selectedPlayer.LiveInventory() {
+		if item.Equipped || item.Slot != slot {
+			continue
+		}
+		return r.resolveRuntimeTemplateBackedEquipEffect(item.Vnum, equipSlot)
+	}
+	return itemcatalog.Template{}, false
+}
+
+func (r *gameRuntime) resolveRuntimeUnequipTemplate(selectedPlayer *player.Runtime, equipSlot inventory.EquipmentSlot) (itemcatalog.Template, bool) {
+	if r == nil || selectedPlayer == nil || !equipSlot.Valid() {
+		return itemcatalog.Template{}, false
+	}
+	for _, item := range selectedPlayer.LiveEquipment() {
+		if !item.Equipped || item.EquipSlot != equipSlot {
+			continue
+		}
+		return r.resolveRuntimeTemplateBackedEquipEffect(item.Vnum, equipSlot)
+	}
+	return itemcatalog.Template{}, false
+}
+
+func (r *gameRuntime) resolveRuntimeTemplateBackedEquipEffect(vnum uint32, equipSlot inventory.EquipmentSlot) (itemcatalog.Template, bool) {
+	if r == nil || !equipSlot.Valid() {
+		return itemcatalog.Template{}, false
+	}
+	template, ok := r.itemTemplates[vnum]
+	if !ok || !itemcatalog.ValidTemplate(template) || template.EquipEffect == nil {
+		return itemcatalog.Template{}, false
+	}
+	templateSlot, ok := inventory.ParseEquipmentSlot(template.EquipSlot)
+	if !ok || templateSlot != equipSlot {
+		return itemcatalog.Template{}, false
+	}
+	return template, true
+}
+
+func (r *gameRuntime) validateInteractionDefinitions(snapshot interactionstore.Snapshot) error {
+	for _, definition := range snapshot.Definitions {
+		if err := r.validateInteractionDefinition(interactionstore.NormalizeDefinition(definition)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *gameRuntime) validateInteractionDefinition(definition interactionstore.Definition) error {
+	if !interactionstore.ValidDefinition(definition) {
+		return interactionstore.ErrInvalidSnapshot
+	}
+	if definition.Kind != interactionstore.KindShopPreview {
+		return nil
+	}
+	for _, entry := range definition.Catalog {
+		template, ok := r.itemTemplates[entry.ItemVnum]
+		if !ok {
+			return interactionstore.ErrInvalidSnapshot
+		}
+		if template.Stackable {
+			if entry.Count > template.MaxCount {
+				return interactionstore.ErrInvalidSnapshot
+			}
+			continue
+		}
+		if entry.Count != 1 {
+			return interactionstore.ErrInvalidSnapshot
+		}
+	}
+	return nil
+}
+
+func interactionDefinitionKey(kind string, ref string) string {
+	return strings.TrimSpace(kind) + "\x00" + strings.TrimSpace(ref)
+}
+
+func (r *gameRuntime) ResolveInteractionDefinition(kind string, ref string) (InteractionDefinition, bool) {
+	if r == nil || r.interactionStore == nil {
+		return InteractionDefinition{}, false
+	}
+	r.interactionDefinitionMu.RLock()
+	defer r.interactionDefinitionMu.RUnlock()
+	definition, ok := r.interactionDefinitions[interactionDefinitionKey(kind, ref)]
+	if !ok {
+		return InteractionDefinition{}, false
+	}
+	return definition, true
+}
+
+func (r *gameRuntime) InteractionDefinitions() []InteractionDefinition {
+	if r == nil || r.interactionStore == nil {
+		return nil
+	}
+	r.interactionDefinitionMu.RLock()
+	defer r.interactionDefinitionMu.RUnlock()
+	return sortedInteractionDefinitions(r.interactionDefinitions)
+}
+
+func (r *gameRuntime) ExportContentBundle() (contentbundle.Bundle, error) {
+	if r == nil || r.staticStore == nil || r.interactionStore == nil {
+		return contentbundle.Bundle{}, ErrContentBundleUnavailable
+	}
+	return contentbundle.FromSnapshots(buildStaticActorStoreSnapshot(r.StaticActors()), buildInteractionDefinitionSnapshot(r.interactionDefinitions))
+}
+
+func (r *gameRuntime) ImportContentBundle(bundle contentbundle.Bundle) (contentbundle.Bundle, error) {
+	if r == nil || r.staticStore == nil || r.interactionStore == nil {
+		return contentbundle.Bundle{}, ErrContentBundleUnavailable
+	}
+	normalized, err := contentbundle.Canonicalize(bundle)
+	if err != nil {
+		return contentbundle.Bundle{}, err
+	}
+	previousBundle, err := r.ExportContentBundle()
+	if err != nil {
+		return contentbundle.Bundle{}, err
+	}
+	if err := r.replaceInteractionDefinitions(interactionstore.Snapshot{Definitions: normalized.InteractionDefinitions}); err != nil {
+		return contentbundle.Bundle{}, err
+	}
+	if err := r.replaceStaticActorsFromBundle(normalized); err != nil {
+		rollbackErr := r.replaceInteractionDefinitions(interactionstore.Snapshot{Definitions: previousBundle.InteractionDefinitions})
+		rollbackErr = errors.Join(rollbackErr, r.replaceStaticActorsFromBundle(previousBundle))
+		if rollbackErr != nil {
+			return contentbundle.Bundle{}, errors.Join(err, rollbackErr)
+		}
+		return contentbundle.Bundle{}, err
+	}
+	return normalized, nil
+}
+
+func (r *gameRuntime) CreateInteractionDefinition(definition InteractionDefinition) (InteractionDefinition, error) {
+	if r == nil || r.interactionStore == nil {
+		return InteractionDefinition{}, ErrInteractionDefinitionsUnavailable
+	}
+	definition = interactionstore.NormalizeDefinition(definition)
+	if err := r.validateInteractionDefinition(definition); err != nil {
+		return InteractionDefinition{}, err
+	}
+	key := interactionDefinitionKey(definition.Kind, definition.Ref)
+
+	r.interactionDefinitionMu.Lock()
+	defer r.interactionDefinitionMu.Unlock()
+	if _, ok := r.interactionDefinitions[key]; ok {
+		return InteractionDefinition{}, ErrInteractionDefinitionExists
+	}
+	snapshot := buildInteractionDefinitionSnapshot(r.interactionDefinitions)
+	snapshot.Definitions = append(snapshot.Definitions, definition)
+	if err := r.interactionStore.Save(snapshot); err != nil {
+		return InteractionDefinition{}, err
+	}
+	if r.interactionDefinitions == nil {
+		r.interactionDefinitions = make(map[string]interactionstore.Definition)
+	}
+	r.interactionDefinitions[key] = definition
+	return definition, nil
+}
+
+func (r *gameRuntime) UpsertInteractionDefinition(definition InteractionDefinition) (InteractionDefinition, error) {
+	if r == nil || r.interactionStore == nil {
+		return InteractionDefinition{}, ErrInteractionDefinitionsUnavailable
+	}
+	definition = interactionstore.NormalizeDefinition(definition)
+	if err := r.validateInteractionDefinition(definition); err != nil {
+		return InteractionDefinition{}, err
+	}
+	key := interactionDefinitionKey(definition.Kind, definition.Ref)
+
+	r.interactionDefinitionMu.Lock()
+	defer r.interactionDefinitionMu.Unlock()
+	next := make(map[string]interactionstore.Definition, len(r.interactionDefinitions)+1)
+	for existingKey, existingDefinition := range r.interactionDefinitions {
+		next[existingKey] = existingDefinition
+	}
+	next[key] = definition
+	if err := r.interactionStore.Save(buildInteractionDefinitionSnapshot(next)); err != nil {
+		return InteractionDefinition{}, err
+	}
+	r.interactionDefinitions = next
+	return definition, nil
+}
+
+func (r *gameRuntime) RemoveInteractionDefinition(kind string, ref string) (InteractionDefinition, error) {
+	if r == nil || r.interactionStore == nil {
+		return InteractionDefinition{}, ErrInteractionDefinitionsUnavailable
+	}
+	kind = strings.TrimSpace(kind)
+	ref = strings.TrimSpace(ref)
+	if kind == "" || ref == "" {
+		return InteractionDefinition{}, interactionstore.ErrInvalidSnapshot
+	}
+
+	r.staticActorMu.Lock()
+	defer r.staticActorMu.Unlock()
+	r.interactionDefinitionMu.Lock()
+	defer r.interactionDefinitionMu.Unlock()
+
+	key := interactionDefinitionKey(kind, ref)
+	definition, ok := r.interactionDefinitions[key]
+	if !ok {
+		return InteractionDefinition{}, ErrInteractionDefinitionNotFound
+	}
+	if interactionDefinitionReferencedByStaticActor(r.sharedWorld.StaticActors(), kind, ref) {
+		return InteractionDefinition{}, ErrInteractionDefinitionReferenced
+	}
+	next := make(map[string]interactionstore.Definition, len(r.interactionDefinitions)-1)
+	for existingKey, existingDefinition := range r.interactionDefinitions {
+		if existingKey == key {
+			continue
+		}
+		next[existingKey] = existingDefinition
+	}
+	if err := r.interactionStore.Save(buildInteractionDefinitionSnapshot(next)); err != nil {
+		return InteractionDefinition{}, err
+	}
+	if len(next) == 0 {
+		r.interactionDefinitions = nil
+	} else {
+		r.interactionDefinitions = next
+	}
+	return definition, nil
+}
+
+func buildInteractionDefinitionSnapshot(definitions map[string]interactionstore.Definition) interactionstore.Snapshot {
+	return interactionstore.Snapshot{Definitions: sortedInteractionDefinitions(definitions)}
+}
+
+func (r *gameRuntime) replaceInteractionDefinitions(snapshot interactionstore.Snapshot) error {
+	if r == nil || r.interactionStore == nil {
+		return ErrInteractionDefinitionsUnavailable
+	}
+	if err := r.validateInteractionDefinitions(snapshot); err != nil {
+		return err
+	}
+	if err := r.interactionStore.Save(snapshot); err != nil {
+		return err
+	}
+	definitions := buildInteractionDefinitionIndex(snapshot)
+	r.interactionDefinitionMu.Lock()
+	r.interactionDefinitions = definitions
+	r.interactionDefinitionMu.Unlock()
+	return nil
+}
+
+func (r *gameRuntime) replaceStaticActorsFromBundle(bundle contentbundle.Bundle) error {
+	if r == nil {
+		return ErrContentBundleUnavailable
+	}
+	for _, actor := range r.StaticActors() {
+		if _, ok := r.RemoveStaticActor(actor.EntityID); !ok {
+			return ErrContentBundleUnavailable
+		}
+	}
+	for _, actor := range bundle.StaticActors {
+		if _, ok := r.RegisterStaticActorWithInteractionAndCombatProfile(actor.Name, actor.MapIndex, actor.X, actor.Y, actor.RaceNum, actor.InteractionKind, actor.InteractionRef, actor.CombatProfile); !ok {
+			return ErrContentBundleUnavailable
+		}
+	}
+	for _, spawnGroup := range bundle.SpawnGroups {
+		if _, ok := r.registerStaticActorWithInteractionCombatProfileAndSpawnGroupRef(spawnGroup.Name, spawnGroup.MapIndex, spawnGroup.X, spawnGroup.Y, spawnGroup.RaceNum, "", "", spawnGroup.CombatProfile, spawnGroup.Ref); !ok {
+			return ErrContentBundleUnavailable
+		}
+	}
+	return nil
+}
+
+func sortedInteractionDefinitions(definitions map[string]interactionstore.Definition) []InteractionDefinition {
+	if len(definitions) == 0 {
+		return nil
+	}
+	ordered := make([]InteractionDefinition, 0, len(definitions))
+	for _, definition := range definitions {
+		ordered = append(ordered, definition)
+	}
+	sort.Slice(ordered, func(i int, j int) bool {
+		if ordered[i].Kind == ordered[j].Kind {
+			return ordered[i].Ref < ordered[j].Ref
+		}
+		return ordered[i].Kind < ordered[j].Kind
+	})
+	return ordered
+}
+
+func interactionDefinitionReferencedByStaticActor(actors []StaticActorSnapshot, kind string, ref string) bool {
+	for _, actor := range actors {
+		if actor.InteractionKind == kind && actor.InteractionRef == ref {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *gameRuntime) resolveStaticActorInteraction(subjectID uint64, targetVID uint32) staticActorInteractionResolution {
+	resolution := staticActorInteractionResolution{TargetVID: targetVID}
+	if r == nil || r.sharedWorld == nil {
+		resolution.Failure = StaticActorInteractionFailureSubjectNotFound
+		resolution.Delivery = staticActorInteractionFailureDelivery(resolution.Failure)
+		return resolution
+	}
+	attempt := r.sharedWorld.AttemptStaticActorInteraction(subjectID, targetVID)
+	resolution.Actor = attempt.Actor
+	if !attempt.Accepted {
+		resolution.Failure = attempt.Failure
+		resolution.Delivery = staticActorInteractionFailureDelivery(resolution.Failure)
+		return resolution
+	}
+	definition, ok := r.ResolveInteractionDefinition(attempt.Actor.InteractionKind, attempt.Actor.InteractionRef)
+	if !ok {
+		resolution.Failure = staticActorInteractionFailureDefinitionNotFound
+		resolution.Delivery = staticActorInteractionFailureDelivery(resolution.Failure)
+		return resolution
+	}
+	resolution.Definition = definition
+	if definition.Kind == interactionstore.KindWarp {
+		if !interactionstore.ValidDefinition(definition) {
+			resolution.Failure = staticActorInteractionFailureWarpDestinationInvalid
+			resolution.Delivery = staticActorInteractionFailureDelivery(resolution.Failure)
+			return resolution
+		}
+		resolution.Accepted = true
+		message := strings.TrimSpace(definition.Text)
+		if message != "" {
+			delivery := chatproto.ChatDeliveryPacket{Type: chatproto.ChatTypeInfo, VID: 0, Empire: 0, Message: message}
+			resolution.Delivery = &delivery
+		}
+		return resolution
+	}
+	preview, ok := r.interactionDefinitionPreview(attempt.Actor.Name, definition)
+	if !ok {
+		resolution.Failure = staticActorInteractionFailureUnsupportedKind
+		resolution.Delivery = staticActorInteractionFailureDelivery(resolution.Failure)
+		return resolution
+	}
+	delivery := chatproto.ChatDeliveryPacket{Type: chatproto.ChatTypeInfo, VID: 0, Empire: 0, Message: preview}
+	resolution.Accepted = true
+	resolution.Delivery = &delivery
+	return resolution
+}
+
+func (r *gameRuntime) resolveStaticActorCombatTarget(subjectID uint64, targetVID uint32) staticActorCombatTargetResolution {
+	resolution := staticActorCombatTargetResolution{TargetVID: targetVID}
+	if r == nil || r.sharedWorld == nil {
+		resolution.Failure = StaticActorCombatTargetFailureSubjectNotFound
+		return resolution
+	}
+	attempt := r.sharedWorld.AttemptStaticActorCombatTarget(subjectID, targetVID)
+	resolution.Actor = attempt.Actor
+	resolution.SnapshotVersion = attempt.SnapshotVersion
+	if !attempt.Accepted {
+		resolution.Failure = attempt.Failure
+		return resolution
+	}
+	packet := combatproto.ServerTargetPacket{TargetVID: attempt.TargetVID, HPPercent: attempt.HPPercent}
+	resolution.Accepted = true
+	resolution.Packet = &packet
+	return resolution
+}
+
+func (r *gameRuntime) resolveSelectedStaticActorNormalAttack(subjectID uint64, activeTargetVID uint32, activeTargetSnapshotVersion uint64, requestedTargetVID uint32) staticActorCombatAttackResolution {
+	resolution := staticActorCombatAttackResolution{ActiveTargetVID: activeTargetVID, ActiveTargetSnapshotVersion: activeTargetSnapshotVersion, RequestedTargetVID: requestedTargetVID}
+	if r == nil || r.sharedWorld == nil {
+		resolution.Failure = StaticActorCombatAttackFailureSubjectNotFound
+		return resolution
+	}
+	attempt := r.sharedWorld.AttemptSelectedStaticActorAttack(subjectID, activeTargetVID, activeTargetSnapshotVersion, requestedTargetVID)
+	resolution.Actor = attempt.Actor
+	if !attempt.Accepted {
+		resolution.Failure = attempt.Failure
+		return resolution
+	}
+	resolution.Accepted = true
+	if attempt.Died {
+		resolution.ClearActiveTarget = true
+		resolution.Frames = [][]byte{
+			worldproto.EncodeDead(worldproto.DeadPacket{VID: activeTargetVID}),
+			combatproto.EncodeServerClearTarget(),
+		}
+		return resolution
+	}
+	packet := combatproto.ServerTargetPacket{TargetVID: activeTargetVID, HPPercent: attempt.HPPercent}
+	resolution.Packet = &packet
+	return resolution
+}
+
+func staticActorInteractionFailureDelivery(failure string) *chatproto.ChatDeliveryPacket {
+	message, ok := staticActorInteractionFailureMessage(failure)
+	if !ok {
+		return nil
+	}
+	delivery := chatproto.ChatDeliveryPacket{Type: chatproto.ChatTypeInfo, VID: 0, Empire: 0, Message: message}
+	return &delivery
+}
+
+func staticActorInteractionFailureMessage(failure string) (string, bool) {
+	switch failure {
+	case StaticActorInteractionFailureSubjectNotFound, StaticActorInteractionFailureSubjectDead:
+		return "Interaction unavailable right now.", true
+	case StaticActorInteractionFailureTargetNotVisible:
+		return "You cannot interact with that target right now.", true
+	case StaticActorInteractionFailureTargetOutOfRange:
+		return "You are too far away to interact with that target.", true
+	case StaticActorInteractionFailureTargetHasNoInteraction:
+		return "Nothing happens.", true
+	case staticActorInteractionFailureDefinitionNotFound:
+		return "Interaction content is missing.", true
+	case staticActorInteractionFailureUnsupportedKind:
+		return "Interaction not supported yet.", true
+	case staticActorInteractionFailureWarpDestinationInvalid:
+		return "Warp destination is invalid.", true
+	case staticActorInteractionFailureWarpNotApplied:
+		return "Warp unavailable right now.", true
+	default:
+		return "", false
+	}
+}
+
+func (r *gameRuntime) interactionDefinitionPreview(actorName string, definition InteractionDefinition) (string, bool) {
+	switch definition.Kind {
+	case interactionstore.KindInfo:
+		return definition.Text, true
+	case interactionstore.KindTalk:
+		return fmt.Sprintf("%s:\n%s", actorName, definition.Text), true
+	case interactionstore.KindShopPreview:
+		return r.shopPreviewInteractionPreview(definition)
+	case interactionstore.KindWarp:
+		summary := fmt.Sprintf("warp -> map %d @ %d,%d", definition.MapIndex, definition.X, definition.Y)
+		message := strings.TrimSpace(definition.Text)
+		if message == "" {
+			return summary, true
+		}
+		return fmt.Sprintf("%s [%s]", message, summary), true
+	default:
+		return "", false
+	}
+}
+
+func (r *gameRuntime) shopPreviewInteractionPreview(definition InteractionDefinition) (string, bool) {
+	if !interactionstore.ValidDefinition(definition) || definition.Kind != interactionstore.KindShopPreview {
+		return "", false
+	}
+	entries := make([]string, 0, len(definition.Catalog))
+	for _, entry := range definition.Catalog {
+		template, ok := r.itemTemplates[entry.ItemVnum]
+		if !ok {
+			return "", false
+		}
+		entries = append(entries, fmt.Sprintf("[%d] %s x%d @ %dg", entry.Slot, template.Name, entry.Count, entry.Price))
+	}
+	if len(entries) == 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%s: %s", definition.Title, strings.Join(entries, "; ")), true
+}
+
+func merchantCatalogEntryBySlot(definition InteractionDefinition, slot uint16) (interactionstore.MerchantCatalogEntry, bool) {
+	if !interactionstore.ValidDefinition(definition) || definition.Kind != interactionstore.KindShopPreview {
+		return interactionstore.MerchantCatalogEntry{}, false
+	}
+	for _, entry := range definition.Catalog {
+		if entry.Slot == slot {
+			return entry, true
+		}
+	}
+	return interactionstore.MerchantCatalogEntry{}, false
+}
+
+func compactInteractionPreview(preview string) string {
+	preview = strings.TrimSpace(preview)
+	const maxPreviewLength = 160
+	if len(preview) <= maxPreviewLength {
+		return preview
+	}
+	return preview[:maxPreviewLength-3] + "..."
+}
+
+func (r *gameRuntime) interactionDefinitionExists(kind string, ref string) bool {
+	if kind == "" && ref == "" {
+		return true
+	}
+	if !worldruntime.ValidStaticActorInteractionMetadata(kind, ref) {
+		return false
+	}
+	if r == nil || r.interactionStore == nil {
+		return true
+	}
+	_, ok := r.ResolveInteractionDefinition(kind, ref)
+	return ok
+}
+
+func (r *gameRuntime) persistStaticActorSnapshot(snapshot []StaticActorSnapshot) bool {
+	if r == nil || r.staticStore == nil {
+		return true
+	}
+	return r.staticStore.Save(buildStaticActorStoreSnapshot(snapshot)) == nil
+}
+
+func buildStaticActorStoreSnapshot(snapshot []StaticActorSnapshot) staticstore.Snapshot {
+	actors := make([]staticstore.StaticActor, 0, len(snapshot))
+	for _, actor := range snapshot {
+		actors = append(actors, staticstore.StaticActor{
+			EntityID:        actor.EntityID,
+			Name:            actor.Name,
+			MapIndex:        actor.MapIndex,
+			X:               actor.X,
+			Y:               actor.Y,
+			RaceNum:         actor.RaceNum,
+			CombatProfile:   actor.CombatProfile,
+			InteractionKind: actor.InteractionKind,
+			InteractionRef:  actor.InteractionRef,
+			SpawnGroupRef:   actor.SpawnGroupRef,
+		})
+	}
+	return staticstore.Snapshot{StaticActors: actors}
+}
+
+func cloneStaticActorSnapshots(snapshot []StaticActorSnapshot) []StaticActorSnapshot {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	cloned := make([]StaticActorSnapshot, len(snapshot))
+	copy(cloned, snapshot)
+	return cloned
+}
+
+func appendStaticActorSnapshot(snapshot []StaticActorSnapshot, actor StaticActorSnapshot) []StaticActorSnapshot {
+	cloned := cloneStaticActorSnapshots(snapshot)
+	return append(cloned, actor)
+}
+
+func staticActorSnapshotIndex(snapshot []StaticActorSnapshot, entityID uint64) int {
+	for i, actor := range snapshot {
+		if actor.EntityID == entityID {
+			return i
+		}
+	}
+	return -1
+}
+
+func currentServerTimeMillis() uint32 {
+	return uint32(time.Now().UnixMilli())
+}
+
+func defaultTicketStoreDir() string {
+	return filepath.Join(os.TempDir(), "go-metin2-server-login-tickets")
+}
+
+func defaultAccountStoreDir() string {
+	return filepath.Join(os.TempDir(), "go-metin2-server-accounts")
+}
+
+func defaultStaticActorStorePath() string {
+	return filepath.Join(os.TempDir(), "go-metin2-server-static-actors.json")
+}
+
+func defaultInteractionStorePath() string {
+	return filepath.Join(os.TempDir(), "go-metin2-server-interaction-definitions.json")
+}
+
+func defaultItemTemplateStorePath() string {
+	return filepath.Join(os.TempDir(), "go-metin2-server-item-templates.json")
+}
+
+func sequentialBytes32(start byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = start + byte(i)
+	}
+	return out
+}
+
+func sequentialBytes48(start byte) [48]byte {
+	var out [48]byte
+	for i := range out {
+		out[i] = start + byte(i)
+	}
+	return out
+}
+
+func sequentialBytes24(start byte) [24]byte {
+	var out [24]byte
+	for i := range out {
+		out[i] = start + byte(i)
+	}
+	return out
+}

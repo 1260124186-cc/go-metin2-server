@@ -1,0 +1,138 @@
+package worldruntime
+
+import (
+	"strings"
+	"time"
+
+	"github.com/MikelCalvo/go-metin2-server/internal/loginticket"
+)
+
+type EntityKind string
+
+const (
+	EntityKindPlayer      EntityKind = "player"
+	EntityKindStaticActor EntityKind = "static_actor"
+
+	StaticActorCombatKindTrainingDummy    = "training_dummy"
+	StaticActorCombatProfileTrainingDummy = StaticActorCombatKindTrainingDummy
+
+	TrainingDummyBootstrapMaxHP                 uint8 = 10
+	TrainingDummyBootstrapMinLiveHP             uint8 = 1
+	TrainingDummyBootstrapDamagePerNormalAttack uint8 = 1
+	TrainingDummyBootstrapRespawnDelay                = 2 * time.Second
+)
+
+type Entity struct {
+	ID   uint64
+	Kind EntityKind
+	VID  uint32
+	Name string
+}
+
+type PlayerEntity struct {
+	Entity    Entity
+	Character loginticket.Character
+}
+
+func (p PlayerEntity) Position() Position {
+	return PositionFromCharacter(p.Character)
+}
+
+type StaticEntity struct {
+	Entity          Entity
+	Position        Position
+	RaceNum         uint32
+	CombatProfile   string
+	InteractionKind string
+	InteractionRef  string
+	SpawnGroupRef   string
+	CombatKind      string
+}
+
+func staticActorCombatProfile(profile string, kind string) string {
+	if profile != "" {
+		return profile
+	}
+	return kind
+}
+
+func normalizeStaticEntityCombat(actor StaticEntity) StaticEntity {
+	profile := staticActorCombatProfile(actor.CombatProfile, actor.CombatKind)
+	actor.CombatProfile = profile
+	actor.CombatKind = profile
+	actor.SpawnGroupRef = strings.TrimSpace(actor.SpawnGroupRef)
+	return actor
+}
+
+func StaticActorVisibilityVID(actor StaticEntity) (uint32, bool) {
+	if actor.Entity.ID == 0 || actor.Entity.ID > uint64(^uint32(0)) || actor.RaceNum > uint32(^uint16(0)) {
+		return 0, false
+	}
+	return uint32(actor.Entity.ID), true
+}
+
+func BootstrapStaticActorCurrentHP(combatKind string) (uint8, bool) {
+	switch combatKind {
+	case StaticActorCombatKindTrainingDummy:
+		return TrainingDummyBootstrapMaxHP, true
+	default:
+		return 0, false
+	}
+}
+
+func BootstrapStaticActorRespawnDelay(combatKind string) (time.Duration, bool) {
+	switch combatKind {
+	case StaticActorCombatKindTrainingDummy:
+		return TrainingDummyBootstrapRespawnDelay, true
+	default:
+		return 0, false
+	}
+}
+
+func BootstrapStaticActorHPPercent(combatKind string, currentHP uint8) (uint8, bool) {
+	switch combatKind {
+	case StaticActorCombatKindTrainingDummy:
+		return bootstrapStaticActorHPPercent(currentHP, TrainingDummyBootstrapMaxHP), true
+	default:
+		return 0, false
+	}
+}
+
+func ApplyBootstrapStaticActorNormalAttack(combatKind string, currentHP uint8) (uint8, uint8, bool) {
+	switch combatKind {
+	case StaticActorCombatKindTrainingDummy:
+		if currentHP == 0 {
+			return 0, 0, false
+		}
+		if currentHP > TrainingDummyBootstrapMaxHP {
+			currentHP = TrainingDummyBootstrapMaxHP
+		}
+		nextHP := currentHP
+		if nextHP <= TrainingDummyBootstrapDamagePerNormalAttack {
+			nextHP = 0
+		} else {
+			nextHP -= TrainingDummyBootstrapDamagePerNormalAttack
+		}
+		hpPercent := bootstrapStaticActorHPPercent(nextHP, TrainingDummyBootstrapMaxHP)
+		return nextHP, hpPercent, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func bootstrapStaticActorHPPercent(currentHP uint8, maxHP uint8) uint8 {
+	if maxHP == 0 {
+		return 0
+	}
+	if currentHP > maxHP {
+		currentHP = maxHP
+	}
+	percent := (int(currentHP) * 100) / int(maxHP)
+	if currentHP > 0 && percent == 0 {
+		percent = 1
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	return uint8(percent)
+}
